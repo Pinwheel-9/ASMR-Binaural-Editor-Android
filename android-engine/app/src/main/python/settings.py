@@ -4,7 +4,7 @@ from pathlib import Path
 from pc_settings import (TOP, SPECS, SECTIONS, FLAGS, FLAG_HELP, PRESETS, PRESET_NOTES, DEFAULT_PRESET, TOP_FLAGS)
 
 # 음원 하나를 폰에서 만들 때 쓰지 않는 항목(좌우 CV 전용, PC 장치, 미리듣기)
-HIDE = {"swap_count", "swap_fade_s", "threads", "use_gpu", "sample_s", "split", "match_level"}
+HIDE = {"threads", "use_gpu", "sample_s", "split"}
 FORMATS = ["m4a", "mp3", "ogg", "opus", "aac", "flac", "wav"]   # PC판과 같음(build_ffmpeg.sh)
 KBPS = ["source", "320", "256", "192"]
 CUSTOM = "커스텀"
@@ -71,6 +71,7 @@ def build(text):
                     **{k: bool(values[k]) for k in ("keep_order", "trim", "match_level", "keep_quiet")})
     args = ["--format", fmt, "--kbps", kbps]
     args += [flag for key, flag in (("keep_order", "--keep-order"), ("trim", "--trim")) if values[key]]
+    if not values["match_level"]: args.append("--no-match")
     return P, args, fmt, name
 
 def check(text):
@@ -89,6 +90,8 @@ def schema(text):
     for tab, sections in SECTIONS.items():
         parts = [dict(title=t, items=[item(k) for k in keys.split() if k in labels and k not in HIDE]) for t, keys in sections]
         parts = [p for p in parts if p["items"]]
+        for p in parts:
+            if p["title"] == "좌우 바꾸기": p["items"].append(item("match_level"))
         if parts: groups.append(dict(title=tab.replace("·GPU", ""), sections=parts))
     return json.dumps(dict(
         preset=preset, format=fmt, kbps=kbps, values=own, formats=FORMATS, bitrates=KBPS,

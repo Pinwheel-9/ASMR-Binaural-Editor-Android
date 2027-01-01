@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설치는 안드로이드가 한 번 확인받음
     static final String LATEST = "https://api.github.com/repos/Pinwheel-9/ASMR-Binaural-Editor-Android/releases/latest";
     static boolean checked, working;
+    static Intent pending;          // 앱이 뒤에 있을 때 받은 설치 확인 창
     static volatile boolean stop;
 
     static long number(String v) {          // v1.2.3 → 10203 (workflow 의 versionCode 와 같은 식)
@@ -80,7 +81,7 @@ class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설
                 String want = f.optString("digest");
                 if (got != size || want.startsWith("sha256:") && !want.substring(7).equalsIgnoreCase(hex.toString())) throw new IOException("받은 파일이 손상되었습니다.");
                 if (Work.busy) throw new IOException("작업 중에는 설치할 수 없습니다.");
-                s.commit(PendingIntent.getActivity(c, 7, new Intent(c, Main.class).setAction("installed"),
+                s.commit(PendingIntent.getBroadcast(c, 7, new Intent(c, Installed.class),
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE).getIntentSender());
                 s.close();
             } catch (Exception e) {
@@ -93,11 +94,19 @@ class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설
         }).start();
     }
 
-    static void result(Main a, Intent i) {          // 설치 프로그램이 돌려주는 상태
-        if (!"installed".equals(i.getAction())) return;
+    static void result(Context c, Intent i) {          // 설치 프로그램이 돌려주는 상태
         int state = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -999);
-        if (state == PackageInstaller.STATUS_PENDING_USER_ACTION) a.startActivity((Intent) i.getParcelableExtra(Intent.EXTRA_INTENT));
-        else if (state != PackageInstaller.STATUS_SUCCESS && state != PackageInstaller.STATUS_FAILURE_ABORTED)
-            a.toast("설치 실패: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+        if (state == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            Intent ask = ((Intent) i.getParcelableExtra(Intent.EXTRA_INTENT)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (Main.front) { c.startActivity(ask); return; }
+            pending = ask;                                  // 뒤에서는 창을 띄울 수 없어 알림을 누르면 이어감
+            NotificationManager m = c.getSystemService(NotificationManager.class);
+            m.createNotificationChannel(new NotificationChannel("update", "업데이트", NotificationManager.IMPORTANCE_HIGH));
+            m.notify(3, new Notification.Builder(c, "update").setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("업데이트를 받았습니다").setContentText("눌러서 설치하세요.").setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(c, 3, new Intent(c, Main.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)).build());
+        } else if (state != PackageInstaller.STATUS_SUCCESS && state != PackageInstaller.STATUS_FAILURE_ABORTED)
+            android.widget.Toast.makeText(c, "설치 실패: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE), android.widget.Toast.LENGTH_LONG).show();
     }
 }

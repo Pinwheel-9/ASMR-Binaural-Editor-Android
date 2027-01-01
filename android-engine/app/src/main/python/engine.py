@@ -1,5 +1,5 @@
 """PC판 build.py 를 그대로 부름. 말소리 인식·소리 분류는 sherpa_onnx.py 를 거쳐 안드로이드 라이브러리를 씀."""
-import contextlib, io, json, os, sys, tempfile, time, traceback
+import contextlib, errno, io, json, os, sys, tempfile, time, traceback
 from pathlib import Path
 from unittest.mock import MagicMock
 for _m in ("tkinter", "tkinter.ttk", "tkinter.font", "tkinter.messagebox", "tkinter.filedialog", "tkinter.simpledialog"):
@@ -67,7 +67,23 @@ def tagging(n):                                  # 소리 분류만 다른 동�
     try: yield
     finally: detect.tag_speech = kept
 
-def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threads=4, sample=False, right=''):
+# build.py 안내 문구 중 폰에는 없는 화면·파일을 가리키는 부분
+PHONE = (("'좌우 CV를 따로 고르기'로", "'CV 2명'에서"),
+         ("'검토' 탭에서 넣을 부분을 '포함'으로 바꾼 뒤 다시 만들 수 있습니다.", '다른 음원이나 프리셋으로 다시 시도해 주세요.'),
+         ('설정 > 램·저장 공간에서 긴 음성 데이터를 하드에 두도록 바꿔 주세요.', '다른 앱을 닫고 다시 시도해 주세요.'),
+         ('ASMR Binaural Editor.bat 으로 실행해 주세요.', '앱을 다시 실행해 주세요.'))
+
+def failure(e, log):                             # 첫 문단: 화면에 보일 원인 한 줄, 그 아래: '자세히 보기'에 넣을 기록
+    if isinstance(e, MemoryError): why = '메모리가 모자랍니다. 다른 앱을 닫고 다시 시도해 주세요.'
+    elif isinstance(e, OSError) and e.errno == errno.ENOSPC: why = '저장 공간이 모자랍니다. 공간을 비우고 다시 시도해 주세요.'
+    else: why = str(e) if isinstance(e, (SystemExit, RuntimeError, ValueError)) else f'{type(e).__name__}: {e}'
+    bad = getattr(e, 'cmd', None) and build.unreadable(e)
+    if bad: why = f'음원을 읽지 못했습니다(손상됐거나 지원하지 않는 형식): {bad}'
+    for old, new in PHONE: why = why.replace(old, new)
+    said = '\n'.join(l for l in log.getvalue().splitlines() if not l.startswith('@@'))
+    return RuntimeError(' '.join(why.split())[:300] + '\n\n' + said[-1500:] + '\n' + traceback.format_exc()[-3000:])
+
+def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threads=4, sample=False, right='', segs=''):
     os.environ['ASMR_GUI'] = '1'
     detect.HERE = build.HERE = Path(models).parent     # 'models' 폴더를 찾는 위치
     Path(work).mkdir(parents=True, exist_ok=True)
@@ -81,16 +97,18 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
     if right and '잡음 제거' in P['gui']['preset_base']:
         raise RuntimeError('단일 음성 잡음 제거 프리셋은 CV 2명 작업에 쓸 수 없습니다. 설정에서 다른 프리셋을 골라 주세요.')
     P.update(use_gpu=False, threads=int(threads))
+    if segs: P.update(json.loads(segs))
     if sample: P['sample_s'] = 120
     params = Path(work)/'params.json'; params.write_text(json.dumps(P), 'utf-8')
     sys.argv = ['build.py', '--mode', 'sample' if sample else 'full', *(['--left', str(src), '--right', str(right)] if right else ['--source', str(src)]), '--out', str(out),
                 '--temp', str(work), '--params', str(params), *extra]
+    old = set((Path(out)/'audio').rglob('*.' + fmt))
     log = Log(); log.cb = cb
     try:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), measured(log), tagging(int(tag_threads)): build.main()
-    except BaseException:
-        raise RuntimeError(log.getvalue()[-1500:] + '\n' + traceback.format_exc()[-4000:])
-    made = sorted((Path(out)/'audio').rglob('*.' + fmt), key=lambda f: f.stat().st_size)
+    except BaseException as x:
+        raise failure(x, log)
+    made = sorted(set((Path(out)/'audio').rglob('*.' + fmt)) - old, key=lambda f: f.stat().st_size)
     if not made: raise RuntimeError('결과 음원이 없습니다.\n' + log.getvalue()[-2000:])
     return str(made[-1]) + f'\n프리셋 {name} · {fmt} · 동시 받아쓰기 {int(threads)}개 · 분류 {int(tag_threads)}개\n' + log.times() + lengths(log.getvalue())
 
@@ -111,8 +129,8 @@ def join(files, out, work, ffmpeg, models, cb=None, chosen='', fast=False, level
     log = Log(); log.cb = cb
     try:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log): build.main()
-    except BaseException:
-        raise RuntimeError(log.getvalue()[-1500:] + '\n' + traceback.format_exc()[-4000:])
+    except BaseException as x:
+        raise failure(x, log)
     made = [f for f in (Path(out)/'audio').rglob('*') if f.is_file() and not f.name.startswith('_')]
     if not made: raise RuntimeError('결과 음원이 없습니다.\n' + log.getvalue()[-2000:])
     return str(max(made, key=lambda f: f.stat().st_size)) + '\n' + log.getvalue()[-1500:]

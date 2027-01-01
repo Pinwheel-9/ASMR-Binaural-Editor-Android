@@ -15,10 +15,12 @@ import java.io.*;
 import java.util.*;
 
 public class Main extends Activity {      // 화면 세 가지: 준비 → 처리 중 → 완료
-    static final int BG = 0xFF121018, CARD = 0xFF1D1A26, SOFT = 0xFF2A2637, ACCENT = 0xFFB69CFF, TEXT = 0xFFF2EFF8, SUB = 0xFF9B95AC;
+    static final int BG = 0xFF121018, CARD = 0xFF1D1A26, SOFT = 0xFF2A2637, ACCENT = 0xFFB69CFF, TEXT = 0xFFF2EFF8, SUB = 0xFF9B95AC, BAD = 0xFFFF8F8F;
     static final int SETUP = 0, WORKING = 1, DONE = 2;
     static volatile boolean saving;
-    static final List<Uri> first = new ArrayList<>(), second = new ArrayList<>();   // 1명 또는 왼쪽, 오른쪽
+    static boolean front;          // 화면이 앞에 떠 있는지
+    static final List<Uri> first = new ArrayList<>(), left = new ArrayList<>(), second = new ArrayList<>();   // 1명·이어 붙이기, CV 왼쪽, CV 오른쪽
+    static boolean merge;          // 음원 1명에서 여러 파일을 하나로 합칠지(조각 파일)
     static Work.Job viewed; static File viewFile; static String shown = ""; int seen;
     static boolean join, fast, level, duo, showResult, wasSample, wasBench, details; static int tab;
 
@@ -30,6 +32,7 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        goTo(getIntent());
         LinearLayout root = column(); root.setBackgroundColor(BG);
         LinearLayout head = row(); head.setPadding(dp(20), dp(14), dp(12), dp(6)); head.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text(head, "ASMR Binaural Editor", 20, TEXT); title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -52,16 +55,22 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
         }
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
     }
-    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); Updater.result(this, i); }
+    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); goTo(i); }
+    void goTo(Intent i) { if ("queue".equals(i.getAction())) { stop(); tab = 1; showResult = false; screen = -1; } }
     @Override protected void onResume() {
         super.onResume();
+        front = true;
+        if (Updater.pending != null) {          // 뒤에 있을 때 받아 둔 업데이트 설치
+            Intent ask = Updater.pending; Updater.pending = null;
+            getSystemService(android.app.NotificationManager.class).cancel(3); startActivity(ask);
+        }
         if (!Work.busy && Work.result == null) {          // 앱이 꺼졌다 켜져도 지난 결과를 열 수 있게
             String last = getSharedPreferences("work", MODE_PRIVATE).getString("result", null);
             if (last != null && new File(last).exists()) Work.result = new File(last);
         }
         render(); ui.post(tick);
     }
-    @Override protected void onPause() { ui.removeCallbacks(tick); super.onPause(); }
+    @Override protected void onPause() { front = false; ui.removeCallbacks(tick); super.onPause(); }
     @Override protected void onDestroy() { if (player != null) player.release(); super.onDestroy(); }
 
     // ───── 화면 그리기 ─────
@@ -86,7 +95,7 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
     void setup() {
         LinearLayout tabs = row(); body.addView(tabs);
         chip(tabs, "음원 1명", !duo && !join, 1, v -> { duo = join = false; render(); });
-        chip(tabs, "CV 2명 (좌·우)", duo, 1, v -> { duo = true; join = false; render(); });
+        chip(tabs, "CV 2명", duo, 1, v -> { duo = true; join = false; render(); });
         chip(tabs, "이어 붙이기", join, 1, v -> { join = true; duo = false; render(); });
         step("1. 음원 고르기");
         if (join) {
@@ -97,13 +106,15 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
             action(Work.busy ? "대기열에 추가" : "이어 붙이기", true, first.size() > 1, v -> start(false));
             return;
         }
-        fileCard(duo ? "왼쪽 음원" : "음원", first, 1);
+        fileCard(duo ? "왼쪽 음원" : "음원", duo ? left : first, duo ? 4 : 1);
         if (duo) fileCard("오른쪽 음원", second, 2);
+        else if (first.size() > 1) option(card(), "조각 파일 합치기 (끄면 파일마다 따로 만듦)", merge, on -> { merge = on; render(); });
         if (Models.missing(new File(getFilesDir(), "models")) > 0) text(card(), "처음 작업할 때 음성 인식 모델(약 210MB)을 한 번 받습니다. 와이파이를 권장합니다.", 13, SUB);
         step("2. 프리셋");
         presets();
-        boolean ready = !first.isEmpty() && (!duo || !second.isEmpty());
-        action(Work.busy ? "대기열에 추가" : "전체 만들기", true, ready, v -> start(false));
+        boolean ready = duo ? !left.isEmpty() && !second.isEmpty() : !first.isEmpty();
+        int each = !duo && !merge ? first.size() : 1;
+        action(each > 1 ? each + "개 대기열에 넣기" : Work.busy ? "대기열에 추가" : "전체 만들기", true, ready, v -> start(false));
     }
     void option(LinearLayout box, String label, boolean on, java.util.function.Consumer<Boolean> set) {
         Switch w = new Switch(this); w.setText(label); w.setTextColor(TEXT); w.setChecked(on);
@@ -165,7 +176,7 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
         link(c, "알림 · 알람 소리 바꾸기", v -> open(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
             .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())));
         link(c = card(), "선택한 음원으로 2분 샘플 만들기", v -> {
-            if (join || first.isEmpty() || duo && second.isEmpty()) toast("'만들기'에서 음원을 먼저 고르세요."); else start(true); });
+            if (join || (duo ? left.isEmpty() || second.isEmpty() : first.isEmpty())) toast("'만들기'에서 음원을 먼저 고르세요."); else start(true); });
         step("저장 공간");
         c = card();
         text(c, "임시 파일 " + size(used(getCacheDir())) + " · 남은 공간 " + size(getCacheDir().getUsableSpace()), 14, TEXT);
@@ -211,13 +222,13 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
             TextView t = text(c, (i + 1) + ". " + name(list.get(i)), 13, TEXT);
             t.setSingleLine(true); t.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE); t.setPadding(0, dp(4), 0, 0);
         }
-        text(c, list.isEmpty() ? "조각 파일은 길게 눌러 여러 개를 고르세요" : (list.size() > 5 ? "외 " + (list.size() - 5) + "개 · " : "") + "눌러서 다시 고르기", 12, SUB);
+        text(c, list.isEmpty() ? (req == 1 ? "길게 눌러 여러 개를 고를 수 있어요" : "파일 하나만 고릅니다") : (list.size() > 5 ? "외 " + (list.size() - 5) + "개 · " : "") + "눌러서 다시 고르기", 12, SUB);
         if (list.size() > 1) link(c, "⇅ 순서 바꾸기", v -> reorder(list));
         c.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), req));
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, req == 1), req));
     }
     void reorder(List<Uri> list) {          // ▲▼ 로 조각 순서를 바꿈
-        LinearLayout box = column(); box.setPadding(dp(16), dp(8), dp(12), dp(8)); box.setBackgroundColor(CARD);
+        LinearLayout box = column(); box.setPadding(dp(16), dp(8), dp(12), dp(8));
         Runnable[] draw = new Runnable[1];
         draw[0] = () -> {
             box.removeAllViews();
@@ -225,6 +236,7 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
                 final int at = i;
                 LinearLayout r = row(); r.setGravity(Gravity.CENTER_VERTICAL); box.addView(r);
                 TextView t = text(r, (i + 1) + ". " + name(list.get(i)), 13, TEXT);
+                t.setMaxLines(3); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
                 for (int step : new int[]{-1, 1}) {
                     int to = at + step;
@@ -266,46 +278,215 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
             if (custom || !saved.isEmpty()) {
                 if (all.length() % 2 == 0) { line = row(); body.addView(line); }
                 chip(line, "커스텀", custom, 1, v -> {
-                    if (!custom) sp.edit().putString(Options.KEY, saved).apply();
+                    if (!custom) try {          // 지금 고른 저장 형식·비트레이트는 그대로 둠
+                        sp.edit().putString(Options.KEY, new JSONObject(saved).put("format", schema.getString("format")).put("kbps", schema.getString("kbps")).toString()).apply();
+                    } catch (JSONException e) { toast(e.getMessage()); }
                     render();
                 });
             }
             if (custom) note = "직접 바꾼 설정을 사용합니다.";
+            JSONObject mine = mine();
+            int count = 0;
+            for (java.util.Iterator<String> k = mine.keys(); k.hasNext(); ) {
+                final String n = k.next(), value = mine.getString(n);
+                if (count++ % 2 == 0) { line = row(); body.addView(line); }
+                boolean using = same(value, settings());
+                if (using) note = "내 프리셋 '" + n + "' · 길게 눌러 지우기";
+                chip(line, "★ " + n, using, 1, v -> {
+                    try { sp.edit().putString(Options.KEY, new JSONObject(value).put("format", schema.getString("format")).put("kbps", schema.getString("kbps")).toString()).apply(); }
+                    catch (JSONException e) { toast(e.getMessage()); }
+                    render();
+                });
+                line.getChildAt(line.getChildCount() - 1).setOnLongClickListener(v -> {
+                    confirm("내 프리셋 '" + n + "'을(를) 지울까요?", () -> { JSONObject left = mine(); left.remove(n); sp.edit().putString("mine", left.toString()).apply(); render(); });
+                    return true;
+                });
+            }
+            if (custom) link(body, "＋ 지금 설정을 내 프리셋으로 저장", v -> savePreset());
             text(body, note + "\n저장 형식: " + schema.getString("format") + " (설정에서 변경)", 13, SUB).setPadding(dp(4), dp(8), dp(4), 0);
         } catch (Exception e) { text(body, "프리셋을 불러오지 못했습니다: " + e.getMessage(), 13, SUB); }
+    }
+    JSONObject mine() {
+        try { return new JSONObject(getSharedPreferences(Options.PREFS, MODE_PRIVATE).getString("mine", "{}")); }
+        catch (JSONException e) { return new JSONObject(); }
+    }
+    static boolean same(String a, String b) {          // 저장 형식은 빼고 프리셋과 고친 값만 비교
+        try {
+            JSONObject x = new JSONObject(a), y = new JSONObject(b), p = x.getJSONObject("values"), q = y.getJSONObject("values");
+            if (!x.optString("preset").equals(y.optString("preset")) || p.length() != q.length()) return false;
+            for (java.util.Iterator<String> k = p.keys(); k.hasNext(); ) { String key = k.next(); if (!q.has(key) || !Options.same(String.valueOf(p.get(key)), String.valueOf(q.get(key)))) return false; }
+            return true;
+        } catch (JSONException e) { return false; }
+    }
+    void savePreset() {
+        android.widget.EditText name = new android.widget.EditText(this); name.setSingleLine(true); name.setHint("프리셋 이름");
+        new android.app.AlertDialog.Builder(this).setTitle("내 프리셋 저장").setView(name).setNegativeButton("취소", null)
+            .setPositiveButton("저장", (d, w) -> {
+                String n = name.getText().toString().trim();
+                if (n.isEmpty()) { toast("이름을 입력해 주세요."); return; }
+                try { getSharedPreferences(Options.PREFS, MODE_PRIVATE).edit().putString("mine", mine().put(n, settings()).toString()).apply(); }
+                catch (JSONException e) { toast(e.getMessage()); }
+                render();
+            }).show();
+    }
+    void maps(File folder) {          // 장면 지도
+        File[] runs = folder.listFiles(File::isDirectory);
+        if (runs == null) return;
+        LinearLayout c = null;
+        for (File run : runs) {
+            File[] found = run.listFiles((d, n) -> n.endsWith("scenes.png"));
+            if (found == null || run.getName().startsWith("_")) continue;
+            for (File f : found) {
+                android.graphics.Bitmap map = android.graphics.BitmapFactory.decodeFile(f.getPath());
+                if (map == null) continue;
+                if (c == null) { c = card(); text(c, "장면 지도 · 파랑 왼쪽, 주황 오른쪽, 회색 지움", 13, SUB); }
+                String side = f.getName().replace("scenes.png", "").replace("_", "");
+                if (!side.isEmpty()) text(c, side + " 음원", 13, SUB);
+                android.widget.ImageView v = new android.widget.ImageView(this); v.setImageBitmap(map); v.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
+                c.addView(v, -1, dp(44));
+            }
+        }
+    }
+    void normalJoin(Work.Job j) {
+        if (resend(new Intent(j.in).putExtra("fast", false))) { Work.jobs.remove(j); Work.version++; }
+        render();
     }
     void queue() {
         Work.Job run = Work.current;
         if (run != null) {
             LinearLayout c = card();
-            text(c, "진행 중 · " + run.title(), 14, SUB);
+            text(c, "진행 중 · " + run.title(), 14, SUB).setMaxLines(2);
             percent = text(c, "", 40, ACCENT);
             progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
             progress.setProgressTintList(ColorStateList.valueOf(ACCENT)); c.addView(progress, -1, dp(14));
             stage = text(c, "", 15, TEXT); clock = text(c, "", 13, SUB);
-            link(c, "이 작업 취소", v -> { Work.cancel = true; toast("현재 단계가 끝나면 멈춥니다."); });
+            link(c, "이 작업 취소", v -> { Work.cancelNow(); toast("취소하는 중…"); });
         }
         for (Work.Job j : Work.jobs) if (j.state == 0) {
-            LinearLayout c = card(); text(c, "대기 · " + j.title(), 15, TEXT);
+            LinearLayout c = card(); text(c, "대기 · " + j.title(), 15, TEXT).setMaxLines(2);
             link(c, "대기열에서 빼기", v -> { Work.jobs.remove(j); Work.version++; render(); });
         }
         for (Work.Job j : Work.jobs) if (j.state == 2) {
-            LinearLayout c = card(); text(c, j.title(), 15, TEXT); text(c, j.message.split("\n")[0], 13, SUB).setMaxLines(2);
-            link(c, "결과 보기", v -> { stop(); viewed = j; viewFile = j.file; shown = j.message; wasSample = j.sample(); wasBench = j.bench(); details = false; showResult = true; render(); });
+            boolean failed = j.message.startsWith("실패"), stopped = j.message.startsWith("취소");
+            LinearLayout c = card();
+            text(c, failed ? "✕ 실패" : stopped ? "취소됨" : "✓ 완료", 13, failed ? BAD : stopped ? SUB : ACCENT);
+            clip(text(c, j.title(), 15, TEXT), 2);
+            if (!stopped) clip(text(c, j.message.split("\n\n")[0].replaceFirst("^실패: ", ""), 13, SUB), failed ? 4 : 2);
+            LinearLayout r = row(); c.addView(r);
+            if (!stopped) chip(r, failed ? "자세히 보기" : "결과 보기", !failed, 1, v -> { stop(); viewed = j; viewFile = j.file; shown = j.message; wasSample = j.sample(); wasBench = j.bench(); details = false; showResult = true; render(); });
+            if (failed && j.message.contains("빠른 이어 붙이기 불가")) button(c, "일반 방식으로 붙이기", true, v -> normalJoin(j));
+            if (failed || stopped) {
+                chip(r, "다시 시도", false, 1, v -> again(j));
+                chip(r, "지우기", false, 1, v -> { Work.jobs.remove(j); Work.version++; render(); });
+            }
         }
         if (Work.jobs.isEmpty()) text(card(), "작업이 없습니다. '만들기'에서 추가하세요.", 15, SUB);
     }
+    void review(File dir, boolean only, org.json.JSONObject changed) {          // 누르면 넣기/빼기, 길게 누르면 듣기
+        try {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            copy(new java.io.FileInputStream(new File(dir, "review.json")), b);
+            org.json.JSONObject info = new org.json.JSONObject(b.toString("UTF-8"));
+            com.chaquo.python.PyObject py = com.chaquo.python.Python.getInstance().getModule("reviewing");
+            org.json.JSONObject data = new org.json.JSONObject(py.callAttr("load", dir.getPath(), info.getString("segs")).toString());
+            org.json.JSONArray rows = data.getJSONArray("rows");
+            java.util.List<Integer> at = new java.util.ArrayList<>();
+            for (int i = 0; i < rows.length(); i++) if (!only || rows.getJSONObject(i).getString("note").contains("애매")) at.add(i);
+            if (only && at.isEmpty()) { toast("확인할 곳이 없습니다."); review(dir, false, changed); return; }
+            String[] names = new String[at.size()]; boolean[] on = new boolean[at.size()];
+            for (int i = 0; i < names.length; i++) {
+                org.json.JSONObject r = rows.getJSONObject(at.get(i));
+                on[i] = changed.optBoolean("" + at.get(i), r.getBoolean("on"));
+                String who = r.getString("who");
+                names[i] = clock(r.getDouble("a")) + "~" + clock(r.getDouble("b")) + (who.equals("원본") ? "" : " " + who) + " · " + r.getString("k") + (r.getString("note").isEmpty() ? "" : "\n" + r.getString("note"));
+            }
+            final android.media.MediaPlayer[] p = {null};
+            android.os.Handler h = new android.os.Handler(getMainLooper());
+            Runnable quiet = () -> { if (p[0] != null) { p[0].release(); p[0] = null; } };
+            android.app.AlertDialog d = new android.app.AlertDialog.Builder(this).setTitle("체크=포함 · 길게 누르면 듣기")
+                .setMultiChoiceItems(names, on, (x, i, v) -> { try { changed.put("" + at.get(i), v); } catch (org.json.JSONException e) {} })
+                .setNeutralButton(only ? "전체 보기" : "확인할 곳만", (x, n) -> review(dir, !only, changed))
+                .setNegativeButton("닫기", null).setPositiveButton("다시 만들기", (x, n) -> {
+                    if (changed.length() == 0) { toast("바꾼 곳이 없습니다."); return; }
+                    try {
+                        String segs = py.callAttr("apply", dir.getPath(), info.getString("segs"), changed.toString()).toString();
+                        rebuild(dir, info, segs);
+                    } catch (Exception e) { toast("다시 만들지 못했습니다: " + e.getMessage()); }
+                }).create();
+            d.setOnDismissListener(x -> { h.removeCallbacks(quiet); quiet.run(); });
+            d.show();
+            d.getListView().setOnItemLongClickListener((a, v, i, id) -> {
+                h.removeCallbacks(quiet); quiet.run();
+                try {
+                    org.json.JSONObject r = rows.getJSONObject(at.get(i));
+                    org.json.JSONArray parts = data.getJSONObject("src").getJSONArray(r.getString("who"));
+                    double from = r.getDouble("a"); int k = 0;
+                    while (k < parts.length() - 1 && from >= parts.getJSONArray(k).getDouble(1) + parts.getJSONArray(k).getDouble(2)) k++;
+                    p[0] = new android.media.MediaPlayer();
+                    p[0].setDataSource(this, android.net.Uri.parse(info.getJSONObject("paths").getString(parts.getJSONArray(k).getString(0).replaceFirst("^.*/in/", ""))));
+                    p[0].prepare();
+                    p[0].seekTo((long) ((from - parts.getJSONArray(k).getDouble(1)) * 1000), android.media.MediaPlayer.SEEK_CLOSEST);
+                    p[0].start();
+                    h.postDelayed(quiet, (long) ((r.getDouble("b") - from) * 1000));
+                } catch (Exception e) { toast("들을 수 없습니다: " + e.getMessage()); }
+                return true;
+            });
+        } catch (Exception e) { toast("검토 자료를 열지 못했습니다: " + e.getMessage()); }
+    }
+    void rebuild(File dir, org.json.JSONObject info, String segs) throws org.json.JSONException {
+                        org.json.JSONArray uris = info.getJSONArray("uris");
+                        android.content.ClipData clip = android.content.ClipData.newRawUri("audio", android.net.Uri.parse(uris.getString(0)));
+                        for (int i = 1; i < uris.length(); i++) clip.addItem(new android.content.ClipData.Item(android.net.Uri.parse(uris.getString(i))));
+                        Intent go = new Intent(this, Work.class).putExtra("settings", info.getString("settings")).putExtra("segs", segs).putExtra("reuse", dir.getPath())
+                            .putExtra("left", info.getInt("left")).putExtra("title", info.getString("title") + " · 수정").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        go.setClipData(clip); resend(go); render();
+    }
+    void ranges(File dir) {
+        android.widget.LinearLayout box = column();
+        android.widget.EditText off = new android.widget.EditText(this), on = new android.widget.EditText(this);
+        off.setHint("뺄 구간  예: 1:20-2:05, 10:00-10:30"); on.setHint("넣을 구간");
+        box.addView(off); box.addView(on);
+        new android.app.AlertDialog.Builder(this).setTitle("원본 시간 기준 (CV 2명은 양쪽에 적용)").setView(box).setNegativeButton("닫기", null)
+            .setPositiveButton("다시 만들기", (d, w) -> {
+                if ((off.getText().toString() + on.getText()).trim().isEmpty()) return;
+                try {
+                    java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+                    copy(new java.io.FileInputStream(new File(dir, "review.json")), b);
+                    org.json.JSONObject info = new org.json.JSONObject(b.toString("UTF-8"));
+                    rebuild(dir, info, com.chaquo.python.Python.getInstance().getModule("reviewing")
+                        .callAttr("ranges", info.getString("segs"), off.getText().toString(), on.getText().toString(), info.getInt("left") > 0).toString());
+                } catch (Exception e) { toast(e.getMessage().replaceFirst("^ValueError: ", "")); }
+            }).show();
+    }
+    static String clock(double s) { return String.format(java.util.Locale.US, "%d:%02d", (int) s / 60, (int) s % 60); }
+    void again(Work.Job j) {          // 같은 음원·설정으로 대기열에 다시 넣음
+        if (resend(new Intent(j.in))) { Work.jobs.remove(j); Work.version++; }
+        render();
+    }
+    boolean resend(Intent go) {          // 앱을 닫았다 열면 음원을 읽을 권한이 끝나 있을 수 있음
+        try { startForegroundService(go); }
+        catch (SecurityException e) { toast("음원을 읽을 권한이 끝났습니다. '만들기'에서 다시 골라 주세요."); return false; }
+        stop(); showResult = false; tab = 1; return true;
+    }
+    static void clip(TextView t, int lines) { t.setMaxLines(lines); t.setEllipsize(android.text.TextUtils.TruncateAt.END); }
     void done() {
         String[] part = shown.split("\n\n", 2);
-        boolean ok = !wasBench && viewFile != null && viewFile.exists();
+        boolean ok = !wasBench && viewFile != null && viewFile.exists(), failed = part[0].startsWith("실패");
         LinearLayout c = card();
-        text(c, wasBench ? "속도 최적화" : ok ? (wasSample ? "샘플이 준비됐습니다" : "완성됐습니다") : "결과", 22, TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+        text(c, failed ? "실패했습니다" : wasBench ? "속도 최적화" : ok ? (wasSample ? "샘플이 준비됐습니다" : "완성됐습니다") : "결과", 22, TEXT).setTypeface(Typeface.DEFAULT_BOLD);
         if (ok) text(c, viewFile.getName(), 14, SUB);
-        text(c, part[0], 14, TEXT).setPadding(0, dp(10), 0, 0);
+        text(c, part[0].replaceFirst("^실패: ", ""), 14, TEXT).setPadding(0, dp(10), 0, 0);
         if (part.length > 1) {
             link(c, details ? "자세히 접기" : "자세히 보기", v -> { details = !details; render(); });
             if (details) text(c, part[1], 12, SUB).setTextIsSelectable(true);
         }
+        File dir = ok ? viewFile.getParentFile() : null;
+        while (dir != null && !new File(dir, "review.json").exists()) dir = dir.getParentFile();
+        final File folder = dir;
+        if (folder != null) maps(folder);
+        if (failed && viewed != null && shown.contains("빠른 이어 붙이기 불가")) button(card(), "일반 방식으로 붙이기", true, v -> normalJoin(viewed));
+        if (folder != null) button(card(), "검토하고 다시 만들기", false, v -> { stop(); review(folder, false, new org.json.JSONObject()); });
+        if (folder != null) link(card(), "시간으로 직접 빼기·넣기", v -> { stop(); ranges(folder); });
         if (ok) {
             c = card();
             seek = new SeekBar(this); seek.setProgressTintList(ColorStateList.valueOf(ACCENT)); seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
@@ -324,8 +505,9 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
             chip(two, "다른 위치에 저장", false, 1, v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType(mime(viewFile.getName())).putExtra(Intent.EXTRA_TITLE, viewFile.getName()), 3));
         }
-        action("처음으로", !wasSample, true, v -> { stop(); showResult = false; render(); });
-        if (wasSample && ok && viewed != null) action("이 설정으로 전체 만들기", true, true, v -> { stop(); startForegroundService(new Intent(viewed.in).putExtra("sample", false).putExtra("title", viewed.title().replace(" · 샘플", ""))); showResult = false; tab = 1; render(); });
+        if (failed && viewed != null) action("다시 시도", true, true, v -> again(viewed));
+        action("처음으로", !wasSample && !failed, true, v -> { stop(); showResult = false; render(); });
+        if (wasSample && ok && viewed != null) action("이 설정으로 전체 만들기", true, true, v -> { resend(new Intent(viewed.in).putExtra("sample", false).putExtra("title", viewed.title().replace(" · 샘플", ""))); render(); });
     }
     void update() {                          // 0.5초마다: 바뀌는 값만 갱신
         if (screen != now() || seen != Work.version) { render(); return; }
@@ -348,14 +530,22 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
     void start(boolean sample) {
         if (saving) return;
         if (!join && duo && settings().contains("잡음 제거")) { toast("단일 음성 잡음 제거 프리셋은 CV 2명에 쓸 수 없습니다."); return; }
-        List<Uri> all = new ArrayList<>(first); if (duo) all.addAll(second);
         stop(); showResult = false; tab = 1;
+        if (!join && !duo && !merge && first.size() > 1) {          // 파일마다 대기열 한 칸. 샘플은 첫 파일만
+            for (Uri u : first) { enqueue(Collections.singletonList(u), 0, sample); if (sample) break; }
+        } else {
+            List<Uri> all = new ArrayList<>(duo ? left : first); if (duo) all.addAll(second);
+            enqueue(all, duo ? left.size() : 0, sample);
+        }
+        render();
+    }
+    void enqueue(List<Uri> all, int lefts, boolean sample) {
         String title = (join ? "이어 붙이기 · " : "") + name(all.get(0)) + (all.size() > 1 ? " 외 " + (all.size() - 1) + "개" : "") + (sample ? " · 샘플" : "");
         ClipData clip = ClipData.newRawUri("audio", all.get(0));
         for (int i = 1; i < all.size(); i++) clip.addItem(new ClipData.Item(all.get(i)));
         Intent go = new Intent(this, Work.class).putExtra("settings", settings()).putExtra("sample", sample).putExtra("title", title).putExtra("join", join && !sample).putExtra("fast", fast).putExtra("level", level)
-            .putExtra("left", duo ? first.size() : 0).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        go.setClipData(clip); startForegroundService(go); render();
+            .putExtra("left", lefts).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        go.setClipData(clip); startForegroundService(go);
     }
     @Override protected void onActivityResult(int req, int res, Intent data) {
         if (res != RESULT_OK || data == null) return;
@@ -370,11 +560,12 @@ public class Main extends Activity {      // 화면 세 가지: 준비 → 처�
             }).start();
             return;
         }
-        List<Uri> list = req == 1 ? first : second; list.clear();
+        List<Uri> list = req == 1 ? first : req == 4 ? left : second; list.clear();
         ClipData c = data.getClipData();
         if (c != null) for (int i = 0; i < c.getItemCount(); i++) list.add(c.getItemAt(i).getUri());
         else list.add(data.getData());
         list.sort(Comparator.comparing((Uri u) -> Work.order(name(u))));
+        for (Uri u : list) try { getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (SecurityException x) {}
         render();
     }
     void stop() { if (player != null) { player.release(); player = null; } playing = null; libSeek = null; }

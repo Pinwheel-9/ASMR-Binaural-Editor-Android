@@ -1442,9 +1442,16 @@ def bitrate(choice, fmt, files):  # choice: 'source' 또는 숫자(kbps)
     print(f'저장 형식: {fmt} {k}kbps', flush=True)
     return k
 
+def fit(text, room):    # 리눅스·안드로이드의 파일 이름 한도는 255바이트(한글·일본어는 한 글자 3바이트). 끝의 번호는 남기고 가운데를 줄임
+    if os.name == 'nt' or len(text.encode()) <= room: return text
+    head, tail = text[:-12], text[-12:]
+    while head and len((head + '…' + tail).encode()) > room: head = head[:-1]
+    return head + '…' + tail
+
 def target(folder, title, tail, ext):    # 같은 이름은 (2), (3)… 윈도우 경로 한도를 넘을 때만 이름을 줄임
     folder.mkdir(parents=True, exist_ok=True)
     title = title[:max(20, 250 - len(str(folder)) - len(tail) - len(ext) - 6)]
+    title = fit(title, 240 - len((tail + ext).encode()))
     n, name = 1, title + tail
     while (folder / (name + ext)).exists():
         n += 1; name = f'{title}{tail} ({n})'
@@ -1529,7 +1536,7 @@ def inputs(path):                 # 파일 하나 또는 조각 폴더
     if not p.exists(): sys.exit(f'음원이 없습니다: {p}')
     files = sorted((f for f in p.iterdir() if f.suffix.lower() in detect.EXT), key=number_order) if p.is_dir() else [p]
     if not files: sys.exit(f'음원 파일이 없습니다: {p}')
-    return files, p.name if p.is_dir() else p.stem
+    return files, fit(p.name if p.is_dir() else p.stem, 180)
 
 def subtract(spans, holes):       # spans 에서 holes 를 뺀 나머지
     for a, b in holes:
@@ -2456,7 +2463,7 @@ OUTPUTS = re.compile(r'(left_|right_)?(scenes\.png|speech_suspects\.csv|segments
 def run_folder(out, sources, copy=1):     # out/<음원 이름>. 같은 음원은 같은 폴더를 다시 씀(지난 표는 지움)
     """sources: 고른 파일이나 폴더 경로. 이름이 같은 다른 음원은 (2), (3)…"""
     stem = ' + '.join(inputs(p)[1] for p in sources)
-    stem = stem[:max(20, min(150, 200 - len(str(out))))].rstrip(' .') or 'result'
+    stem = fit(stem[:max(20, min(150, 200 - len(str(out))))], 180).rstrip(' .') or 'result'
     if stem in ('audio', '_cache', '_preview', '_queue'): stem += '_result'
     mine = '\n'.join(str(Path(p).resolve()) for p in sources)
     if copy > 1: mine += f'\n#{copy}'       # 대기열에 같은 음원을 더 넣은 항목은 폴더를 따로

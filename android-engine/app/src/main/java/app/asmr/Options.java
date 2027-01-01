@@ -42,9 +42,7 @@ public class Options extends Activity {          // 설정 화면: 항목 목록
         return v.has(key) ? v.get(key) : schema.getJSONObject("defaults").get(key);
     }
     boolean custom() throws JSONException {
-        JSONObject v = presetValues().getJSONObject("values");
-        for (Iterator<String> it = own.keys(); it.hasNext(); ) if (v.has(it.next())) return true;
-        return false;
+        return own.length() > 0;          // 만들기 화면·결과 이름과 같은 기준
     }
     void showNote() throws JSONException {
         String text = presetValues().getString("note");
@@ -149,7 +147,7 @@ public class Options extends Activity {          // 설정 화면: 항목 목록
         label(c, "저장 형식", 17);
         final String[] formats = strings(schema.getJSONArray("formats"));
         spinner(c, formats, Arrays.asList(formats).indexOf(format), new Picked() { public void pick(int i) { format = formats[i]; } });
-        label(c, "비트레이트 (m4a·aac)", 17);
+        label(c, "비트레이트 (wav·flac 제외)", 17);
         final String[] rates = strings(schema.getJSONArray("bitrates"));
         String[] shown = new String[rates.length];
         for (int i = 0; i < rates.length; i++) shown[i] = rates[i].equals("source") ? "원본과 같게" : rates[i] + "kbps";
