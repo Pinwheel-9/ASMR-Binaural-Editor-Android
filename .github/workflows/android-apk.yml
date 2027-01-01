@@ -43,12 +43,16 @@ jobs:
           echo "VNAME=$V" >> $GITHUB_ENV
           echo "VCODE=$((10#$a*10000+10#$b*100+10#${c:-0}))" >> $GITHUB_ENV
       - run: gradle -p android-engine assembleDebug
+      - name: Name the APK
+        run: |
+          V=${VNAME:-$(grep -oP "'VNAME'\) \?: '\K[^']+" android-engine/app/build.gradle)}
+          mkdir -p dist
+          cp android-engine/app/build/outputs/apk/debug/app-debug.apk "dist/ASMR-Binaural-Editor-$V.apk"
       - name: Attach APK to release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp android-engine/app/build/outputs/apk/debug/*.apk ASMR-Binaural-Editor-$VNAME.apk
-          gh release upload "$GITHUB_REF_NAME" ASMR-Binaural-Editor-$VNAME.apk --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/*.apk --clobber
       - uses: actions/upload-artifact@v4
-        with: { name: asmr-apk, path: android-engine/app/build/outputs/apk/debug/*.apk }
+        with: { name: asmr-apk, path: dist/*.apk }
