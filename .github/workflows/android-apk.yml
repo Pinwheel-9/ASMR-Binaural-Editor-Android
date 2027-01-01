@@ -1,0 +1,54 @@
+name: Android APK
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+  push:
+    branches: ['**']
+    paths: ['android-engine/**', '.github/workflows/android-apk.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - name: Build ffmpeg for Android
+        run: bash android-engine/build_ffmpeg.sh android-engine/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+      - name: Download speech library
+        run: |
+          curl -fsSL -o sherpa-onnx.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+          echo "1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc  sherpa-onnx.aar" | sha256sum -c -
+          mkdir -p android-engine/app/libs
+          mv sherpa-onnx.aar android-engine/app/libs/
+      - name: Restore signing key
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+        run: |
+          if [ -n "$ANDROID_KEY" ]; then echo "$ANDROID_KEY" | base64 -di > android-engine/app/test.jks
+          else echo "::warning::ANDROID_KEY 비밀값이 없어 이번 빌드만의 서명을 씁니다"; fi
+      - name: Version from release tag
+        if: github.event_name == 'release'
+        run: |
+          V=${GITHUB_REF_NAME#v}
+          [[ $V =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::태그는 v1.0.0 형식이어야 합니다"; exit 1; }
+          test -f android-engine/app/test.jks || { echo "::error::ANDROID_KEY 비밀값이 필요합니다"; exit 1; }
+          IFS=. read -r a b c <<< "$V"
+          echo "VNAME=$V" >> $GITHUB_ENV
+          echo "VCODE=$((10#$a*10000+10#$b*100+10#${c:-0}))" >> $GITHUB_ENV
+      - run: gradle -p android-engine assembleDebug
+      - name: Attach APK to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android-engine/app/build/outputs/apk/debug/*.apk ASMR-Binaural-Editor-$VNAME.apk
+          gh release upload "$GITHUB_REF_NAME" ASMR-Binaural-Editor-$VNAME.apk --clobber
+      - uses: actions/upload-artifact@v4
+        with: { name: asmr-apk, path: android-engine/app/build/outputs/apk/debug/*.apk }
