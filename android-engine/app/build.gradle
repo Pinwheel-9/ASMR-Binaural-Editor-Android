@@ -1,0 +1,25 @@
+plugins { id 'com.android.application'; id 'com.chaquo.python' }
+android {
+    namespace 'app.asmr'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'app.asmr.engine'
+        minSdk 26
+        targetSdk 34
+        versionCode((System.getenv('VCODE') ?: '22').toInteger())
+        versionName(System.getenv('VNAME') ?: '0.21')
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    signingConfigs {
+        debug {                                   // 빌드마다 같은 서명을 써서 덮어 설치가 되게 함(키는 저장소 비밀값에서 받음)
+            if (file('test.jks').exists()) { storeFile file('test.jks'); storePassword 'android'; keyAlias 'asmr'; keyPassword 'android' }
+        }
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+    androidResources { noCompress 'onnx' }
+}
+dependencies {
+    implementation files('libs/sherpa-onnx.aar')                  // 말소리 인식·소리 분류(PC판과 같은 2.0.4)
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.0.21'
+}
+chaquopy { defaultConfig { version '3.12'; pip { install 'numpy' } } }
