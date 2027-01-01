@@ -4,7 +4,7 @@ import numpy as np
 from java import jarray, jclass, jfloat
 
 __version__ = 'android'
-Result = namedtuple('Result', 'text timestamps')
+Result = namedtuple('Result', 'text timestamps tokens')
 Event = namedtuple('Event', 'name index prob')
 _made = {}                            # 모델은 앱이 켜져 있는 동안 한 번만 읽음
 
@@ -36,7 +36,7 @@ class OfflineRecognizer:
     def decode_stream(self, st):
         self.r.decode(st.s)
         r = self.r.getResult(st.s)
-        st.result = Result(str(r.getText()), list(r.getTimestamps()))
+        st.result = Result(str(r.getText()), list(r.getTimestamps()), [str(t) for t in r.getTokens()])
         st.s.release()                # 네이티브 메모리는 바로 돌려줌
 
 def AudioTaggingModelConfig(ced='', num_threads=1, provider='cpu'):

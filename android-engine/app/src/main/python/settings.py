@@ -1,7 +1,7 @@
 """설정 화면이 쓰는 항목 목록과, 고른 설정 → build.py 설정 파일·실행 옵션. 값의 뜻과 변환은 PC판 gui.py 와 같음."""
 import json, math
 from pathlib import Path
-from pc_settings import (TOP, SPECS, SECTIONS, FLAGS, FLAG_HELP, PRESETS, PRESET_NOTES, DEFAULT_PRESET, TOP_FLAGS)
+from pc_settings import (TOP, SPECS, SECTIONS, FLAGS, FLAG_HELP, PRESETS, PRESET_NOTES, DEFAULT_PRESET, TOP_FLAGS, PRESET_COMMON)
 
 # 음원 하나를 폰에서 만들 때 쓰지 않는 항목(좌우 CV 전용, PC 장치, 미리듣기)
 HIDE = {"threads", "use_gpu", "sample_s", "split"}
@@ -73,6 +73,36 @@ def build(text):
     args += [flag for key, flag in (("keep_order", "--keep-order"), ("trim", "--trim")) if values[key]]
     if not values["match_level"]: args.append("--no-match")
     return P, args, fmt, name
+
+def export_presets(mine):      # 내 프리셋 {이름: 설정 글자} → PC판 '프리셋 가져오기'가 읽는 형식
+    out = {}
+    for name, text in json.loads(mine).items():
+        preset, _, _, own = _load(text)
+        out[name] = {**PRESETS[preset], **own}
+    if not out: raise ValueError('내 프리셋이 없습니다.')
+    return json.dumps(out, ensure_ascii=False, indent=2)
+
+def import_presets(text):      # PC판·폰에서 내보낸 파일 → {이름: 설정 글자}. 손대지 않은 기본 프리셋은 건너뜀
+    try: data = json.loads(text.lstrip('\ufeff'))
+    except ValueError: data = None
+    if not isinstance(data, dict): raise ValueError('프리셋이 들어 있는 파일이 아닙니다.')
+    known, out = _defaults(), {}
+    for name, values in data.items():
+        name = str(name).strip()
+        if not name or name == CUSTOM or not isinstance(values, dict): continue
+        good = {k: v for k, v in values.items() if k in known and k not in HIDE
+                and isinstance(v, bool) == isinstance(known[k], bool) and isinstance(v, (bool, str, int, float))}
+        if not good: continue
+        if name in PRESETS:
+            if all(_same(v, {**known, **PRESETS[name]}[k]) for k, v in good.items()): continue
+            name += ' (가져옴)'
+        full = {k: v for k, v in {**PRESET_COMMON, **good}.items() if k in known and k not in HIDE}
+        differ = lambda p: {k: v for k, v in full.items() if not _same(v, {**known, **PRESETS[p]}[k])}
+        base = min(PRESETS, key=lambda p: len(differ(p)))
+        made = json.dumps(dict(preset=base, values=differ(base)), ensure_ascii=False)
+        if not check(made): out[name] = made
+    if not out: raise ValueError('가져올 프리셋이 없습니다(기본 프리셋은 이미 있습니다).')
+    return json.dumps(out, ensure_ascii=False)
 
 def check(text):
     try: build(text)

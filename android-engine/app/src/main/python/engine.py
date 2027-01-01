@@ -1,10 +1,12 @@
 """PC판 build.py 를 그대로 부름. 말소리 인식·소리 분류는 sherpa_onnx.py 를 거쳐 안드로이드 라이브러리를 씀."""
-import contextlib, errno, io, json, os, sys, tempfile, time, traceback
+import contextlib, errno, io, json, os, re, sys, tempfile, time, traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
 for _m in ("tkinter", "tkinter.ttk", "tkinter.font", "tkinter.messagebox", "tkinter.filedialog", "tkinter.simpledialog"):
     sys.modules[_m] = MagicMock()          # 안드로이드에는 tkinter 가 없음
-import detect, build, settings
+import numpy as np
+import detect, build, settings, learned, ear, learn_files
 
 def spent():                                     # 이 앱과 ffmpeg 가 지금까지 쓴 CPU 시간(초)
     return sum(os.times()[:4])
@@ -58,7 +60,13 @@ def lengths(text):                                # PC판이 출력한 '길이 �
     if not at: return ''
     end = at[-1] + 1
     while end < len(lines) and lines[end].startswith('  '): end += 1
-    return '\n' + '\n'.join(lines[at[-1]:end])
+    return '\n' + korean('\n'.join(lines[at[-1]:end]))
+
+def korean(text):                                 # 길이 내역의 '분:초'를 '시간 분 초'로
+    def unit(m):
+        h, rest = divmod(int(m[1]) * 60 + int(m[2]), 3600); mm, ss = divmod(rest, 60)
+        return (f'{h}시간 ' if h else '') + (f'{mm}분 ' if h or mm else '') + f'{ss}초'
+    return re.sub(r'(?<![\d:.])(\d+):(\d\d)(?![\d:.])', unit, text)
 
 @contextlib.contextmanager
 def tagging(n):                                  # 소리 분류만 다른 동시 수로 돌림. 결과는 같음
@@ -83,7 +91,7 @@ def failure(e, log):                             # 첫 문단: 화면에 보일 
     said = '\n'.join(l for l in log.getvalue().splitlines() if not l.startswith('@@'))
     return RuntimeError(' '.join(why.split())[:300] + '\n\n' + said[-1500:] + '\n' + traceback.format_exc()[-3000:])
 
-def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threads=4, sample=False, right='', segs=''):
+def setup(work, ffmpeg, models):                 # 임시 폴더, ffmpeg, 모델 위치
     os.environ['ASMR_GUI'] = '1'
     detect.HERE = build.HERE = Path(models).parent     # 'models' 폴더를 찾는 위치
     Path(work).mkdir(parents=True, exist_ok=True)
@@ -93,6 +101,10 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
         if link.is_symlink(): link.unlink()
         link.symlink_to(ffmpeg)
         os.environ['PATH'] = str(work) + os.pathsep + os.environ.get('PATH', '')
+
+def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threads=4, sample=False, right='', segs='', split=False, learn=''):
+    setup(work, ffmpeg, models)
+    learn_files.use(learn)
     P, extra, fmt, name = settings.build(chosen)      # 설정 화면에서 고른 프리셋·세부값·형식
     if right and '잡음 제거' in P['gui']['preset_base']:
         raise RuntimeError('단일 음성 잡음 제거 프리셋은 CV 2명 작업에 쓸 수 없습니다. 설정에서 다른 프리셋을 골라 주세요.')
@@ -101,7 +113,7 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
     if sample: P['sample_s'] = 120
     params = Path(work)/'params.json'; params.write_text(json.dumps(P), 'utf-8')
     sys.argv = ['build.py', '--mode', 'sample' if sample else 'full', *(['--left', str(src), '--right', str(right)] if right else ['--source', str(src)]), '--out', str(out),
-                '--temp', str(work), '--params', str(params), *extra]
+                '--temp', str(work), '--params', str(params), *extra, *(['--split'] if split and not sample else [])]
     old = set((Path(out)/'audio').rglob('*.' + fmt))
     log = Log(); log.cb = cb
     try:
@@ -110,18 +122,13 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
         raise failure(x, log)
     made = sorted(set((Path(out)/'audio').rglob('*.' + fmt)) - old, key=lambda f: f.stat().st_size)
     if not made: raise RuntimeError('결과 음원이 없습니다.\n' + log.getvalue()[-2000:])
-    return str(made[-1]) + f'\n프리셋 {name} · {fmt} · 동시 받아쓰기 {int(threads)}개 · 분류 {int(tag_threads)}개\n' + log.times() + lengths(log.getvalue())
+    picked = [made[-1]]
+    if split and not sample:                     # 나눈 파일은 1부부터 모두 돌려줌(탭으로 구분)
+        picked = sorted((f for f in made if re.search(r'\(part\d+\)', f.name)), key=lambda f: int(re.findall(r'\(part(\d+)\)', f.name)[-1])) or picked
+    return '\t'.join(map(str, picked)) + f'\n프리셋 {name} · {fmt} · 동시 받아쓰기 {int(threads)}개 · 분류 {int(tag_threads)}개\n' + log.times() + lengths(log.getvalue())
 
 def join(files, out, work, ffmpeg, models, cb=None, chosen='', fast=False, level=False):
-    os.environ['ASMR_GUI'] = '1'
-    detect.HERE = build.HERE = Path(models).parent
-    Path(work).mkdir(parents=True, exist_ok=True)
-    tempfile.tempdir = os.environ['TMPDIR'] = str(work)
-    if ffmpeg:
-        link = Path(work)/'ffmpeg'
-        if link.is_symlink(): link.unlink()
-        link.symlink_to(ffmpeg)
-        os.environ['PATH'] = str(work) + os.pathsep + os.environ.get('PATH', '')
+    setup(work, ffmpeg, models)
     P, extra, fmt, name = settings.build(chosen)
     params = Path(work)/'params.json'; params.write_text(json.dumps(P), 'utf-8')
     sys.argv = ['build.py', '--concat', *files.split('\n'), '--out', str(out), '--temp', str(work), '--params', str(params),
@@ -134,3 +141,36 @@ def join(files, out, work, ffmpeg, models, cb=None, chosen='', fast=False, level
     made = [f for f in (Path(out)/'audio').rglob('*') if f.is_file() and not f.name.startswith('_')]
     if not made: raise RuntimeError('결과 음원이 없습니다.\n' + log.getvalue()[-2000:])
     return str(max(made, key=lambda f: f.stat().st_size)) + '\n' + log.getvalue()[-1500:]
+
+class Said(io.StringIO):                        # 받아쓰기 출력 → 진행률
+    def __init__(self, cb): super().__init__(); self.cb = cb
+    def write(self, s):
+        m = re.search(r'받아쓰는 중 (\d+)%', s)
+        if self.cb is not None and m: self.cb.step(f'{m[1]} 받아쓰는 중')
+        elif self.cb is not None and '말이 있는 곳' in s: self.cb.step('0 말이 있는 곳 찾는 중')
+        return super().write(s)
+
+class Watched:                                  # 말 찾는 동안에도 취소가 되게
+    def __init__(self, tagger, cb): self.tagger, self.cb = tagger, cb
+    def create_stream(self):
+        if self.cb is not None: self.cb.check()
+        return self.tagger.create_stream()
+    def compute(self, s): return self.tagger.compute(s)
+
+def dictate(src, work, ffmpeg, models, cb=None, threads=4):
+    """음원의 말을 .txt 와 .srt 로. PC판 transcribe.py 를 그대로 씀. 돌려주는 값: 'txt 경로\\n줄 수'"""
+    setup(work, ffmpeg, models)
+    import sherpa_onnx, transcribe
+    P = dict(settings._shipped(), use_gpu=False, threads=int(threads))
+    model = detect.asr_dir(Path(models), False)
+    tagger = detect.tagger_for(Path(models), 1, 'cpu')
+    if model is None or tagger is None: raise RuntimeError('모델이 없습니다. 다시 시도해 주세요.')
+    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(model=detect.native(model/'model.int8.onnx'), tokens=detect.native(model/'tokens.txt'),
+                                                         num_threads=1, language='auto', use_itn=False, provider='cpu')
+    log = Said(cb)
+    try:
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), ThreadPoolExecutor(detect.workers(P)) as pool:
+            base, count = transcribe.transcribe(Path(src), P, rec, Watched(tagger, cb), pool)
+    except BaseException as x:
+        raise failure(x, log)
+    return f'{base}.txt\n{count}'

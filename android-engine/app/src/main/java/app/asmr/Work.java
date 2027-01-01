@@ -17,12 +17,14 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     static volatile boolean busy, cancel;
     static volatile String status = "";
     static volatile File result;
+    static volatile File[] results;          // 나눠 저장·받아쓰기처럼 결과가 여러 파일일 때
     static volatile long started;
     static class Job {                       // 대기열 한 칸. 목록은 화면 스레드에서만 바꿈
-        final Intent in; int state; boolean old; String message = "", saved = ""; File file;   // state: 0 대기, 1 진행, 2 끝
+        final Intent in; int state; boolean old; String message = "", saved = ""; File file; File[] files;   // state: 0 대기, 1 진행, 2 끝
         Job(Intent i) { in = i; }
         boolean bench() { return "bench".equals(in.getAction()); }
         boolean sample() { return in.getBooleanExtra("sample", false); }
+        boolean dictate() { return in.getBooleanExtra("dictate", false); }
         String title() { return bench() ? "속도 최적화" : in.getStringExtra("title"); }
     }
     static final java.util.List<Job> jobs = new java.util.ArrayList<>();
@@ -118,7 +120,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         final String settings = intent.getStringExtra("settings");
         final boolean sample = intent.getBooleanExtra("sample", false);
         final int lefts = intent.getIntExtra("left", 0);
-        cancel = false; warn = ""; cutNote = ""; outDir = null;
+        cancel = false; warn = ""; cutNote = ""; outDir = null; results = null;
         started = SystemClock.elapsedRealtime();
         final boolean bench = "bench".equals(intent.getAction());
         final PowerManager.WakeLock lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "asmr:work");
@@ -139,7 +141,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
             new Handler(Looper.getMainLooper()).post(() -> {
                 boolean stopped = cancel, last = true, failed = end.startsWith("실패");
                 job.state = 2; job.message = end;
-                if (!bench && !stopped && !failed) { job.file = result; job.saved = getSharedPreferences("work", MODE_PRIVATE).getString("saved", ""); }
+                if (!bench && !stopped && !failed) { job.file = result; job.files = results; job.saved = getSharedPreferences("work", MODE_PRIVATE).getString("saved", ""); }
                 lock.release();
                 for (Job x : jobs) if (x.state == 0) last = false;
                 next(false);
@@ -164,6 +166,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         in.mkdirs(); o.mkdirs(); w.mkdirs();
         outDir = o;
         long t = SystemClock.elapsedRealtime();
+        if (current.dictate()) return dictate(uris.get(0), in, o, w);
         if (join) {
             StringBuilder list = new StringBuilder();
             for (int i = 0; i < uris.size(); i++) {
@@ -177,7 +180,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
                 getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", new File(getFilesDir(), "models").getPath(), new Step(), settings,
                 current.in.getBooleanExtra("fast", false), current.in.getBooleanExtra("level", false)).toString().split("\n", 2);
             if (cancel) throw new IOException("취소했습니다");
-            result = new File(got[0]);
+            result = new File(got[0]); results = new File[]{result};
             tidy(o);
             getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", got[0]).apply();
             return "이어 붙이기 완료. " + export(result) + "\n\n" + (got.length > 1 ? got[1] : "");
@@ -195,23 +198,29 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         File models = models();
         say("처리 시작…");
         long t0 = SystemClock.elapsedRealtime();
+        boolean split = !sample && current.in.getBooleanExtra("split", false);
         String[] made = Python.getInstance().getModule("engine").callAttr("run", src.getPath(), o.getPath(), w.getPath(),
             getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", models.getPath(), new Step(), settings,
-            getSharedPreferences("speed", MODE_PRIVATE).getInt("threads", 4), getSharedPreferences("speed", MODE_PRIVATE).getInt("tag_threads", 4), sample, right == null ? "" : right.getPath(), segs == null ? "" : segs).toString().split("\n", 2);
+            getSharedPreferences("speed", MODE_PRIVATE).getInt("threads", 4), getSharedPreferences("speed", MODE_PRIVATE).getInt("tag_threads", 4), sample, right == null ? "" : right.getPath(), segs == null ? "" : segs,
+            split, new File(getFilesDir(), "learned").getPath()).toString().split("\n", 2);
         if (cancel) throw new IOException("취소했습니다");
         src.delete(); Main.wipe(in);
-        result = new File(made[0]);
+        String[] paths = made[0].split("\t");
+        results = new File[paths.length];
+        for (int i = 0; i < paths.length; i++) results[i] = new File(paths[i]);
+        result = results[0];
         if (!sample) try {
             org.json.JSONArray list = new org.json.JSONArray();
             for (Uri u : uris) list.put(u.toString());
             String text = new org.json.JSONObject().put("settings", settings).put("segs", segs == null ? "" : segs).put("left", lefts)
+                .put("split", split).put("labels", current.in.getStringExtra("labels") == null ? "" : current.in.getStringExtra("labels"))
                 .put("title", current.title().replace(" · 수정", "")).put("uris", list).put("paths", new org.json.JSONObject(where)).toString();
             try (OutputStream out = new FileOutputStream(new File(o, "review.json"))) { out.write(text.getBytes("UTF-8")); }
         } catch (Exception e) {}
-        getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", made[0]).apply();   // 앱이 꺼졌다 켜져도 저장 가능
+        getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", paths[0]).putString("parts", String.join("\n", paths)).apply();   // 앱이 꺼졌다 켜져도 저장 가능
         long took = (SystemClock.elapsedRealtime() - t0) / 1000;
-        return warn + cutNote + "완료 (" + took + "초). " + (sample ? "샘플입니다. '결과 듣기'로 확인한 뒤 마음에 들면 전체를 만드세요." : export(result)) + "\n\n"
-            + "파일 복사 " + copied + "초\n" + (made.length > 1 ? made[1] : "");
+        return warn + cutNote + "완료 (" + Main.span(took) + "). " + (sample ? "샘플입니다. '결과 듣기'로 확인한 뒤 마음에 들면 전체를 만드세요." : export(results) + (paths.length > 1 ? " " + paths.length + "개로 나눴습니다." : "")) + "\n\n"
+            + "파일 복사 " + Main.span(copied) + "\n" + (made.length > 1 ? made[1] : "");
     }
 
     static void tidy(File o) {          // 폰에서는 다시 쓰지 않는 분석 파일은 결과가 나오면 지움
@@ -286,25 +295,55 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         return to;
     }
 
-    String export(File f) {                  // 결과를 음악 폴더에 자동 저장. 실패해도 결과는 남음
+    String dictate(Uri u, File in, File o, File w) throws Exception {          // 음원의 말을 .txt 와 .srt 로
+        say("음원 복사 중…");
+        File src = new File(in, fit(nameOf(u), 200));          // 뒤에 _transcript.txt 가 붙어도 255바이트 안
+        take(u, src);
+        File models = models();
+        say("처리 시작…");
+        long t0 = SystemClock.elapsedRealtime();
+        String[] got = Python.getInstance().getModule("engine").callAttr("dictate", src.getPath(), w.getPath(),
+            getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", models.getPath(), new Step(),
+            getSharedPreferences("speed", MODE_PRIVATE).getInt("threads", 4)).toString().split("\n", 2);
+        if (cancel) throw new IOException("취소했습니다");
+        File made = new File(got[0]), srtMade = new File(got[0].substring(0, got[0].length() - 4) + ".srt");
+        File txt = new File(o, made.getName()), srt = new File(o, srtMade.getName());
+        if (!made.renameTo(txt) || !srtMade.renameTo(srt)) throw new IOException("받아쓴 파일을 옮기지 못했습니다.");
+        result = txt; results = new File[]{txt, srt};
+        getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", txt.getPath()).apply();
+        String where = export(results);
+        long took = (SystemClock.elapsedRealtime() - t0) / 1000;
+        return "받아쓰기 완료 (" + Main.span(took) + ", " + got[1] + "줄). " + where + (where.startsWith("자동 저장했") ? " (다운로드/ASMR Binaural Editor)" : "");
+    }
+
+    String export(File... files) {          // 결과를 음악 폴더(받아쓰기는 다운로드)에 자동 저장. 실패해도 결과는 남음
         if (Build.VERSION.SDK_INT < 29) return "'다른 위치에 저장'을 누르세요.";
-        Uri to = null;
-        try {
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
-            v.put(MediaStore.MediaColumns.MIME_TYPE, Main.mime(f.getName()));
-            v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Music/ASMR Binaural Editor");
-            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            to = getContentResolver().insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v);
-            Main.copy(new FileInputStream(f), getContentResolver().openOutputStream(to));
-            v.clear(); v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            getSharedPreferences("work", MODE_PRIVATE).edit().putString("saved", to.toString()).apply();
-            getContentResolver().update(to, v, null, null);
-            return "자동 저장했습니다.";
-        } catch (Exception e) {
-            if (to != null) getContentResolver().delete(to, null, null);
-            return "자동 저장 실패(" + e.getMessage() + "). '다른 위치에 저장'을 누르세요.";
+        StringBuilder saved = new StringBuilder();
+        String failed = null;
+        for (int i = 0; i < files.length; i++) {
+            File f = files[i];
+            Uri to = null;
+            if (i > 0) saved.append('\n');          // 파일 순서와 줄 번호를 맞춤
+            try {
+                boolean words = f.getName().endsWith(".txt") || f.getName().endsWith(".srt");
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
+                v.put(MediaStore.MediaColumns.MIME_TYPE, Main.mime(f.getName()));
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, (words ? "Download" : "Music") + "/ASMR Binaural Editor");
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                to = getContentResolver().insert(words ? MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    : MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v);
+                Main.copy(new FileInputStream(f), getContentResolver().openOutputStream(to));
+                v.clear(); v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(to, v, null, null);
+                saved.append(to);
+            } catch (Exception e) {
+                if (to != null) getContentResolver().delete(to, null, null);
+                failed = e.getMessage();
+            }
         }
+        getSharedPreferences("work", MODE_PRIVATE).edit().putString("saved", saved.toString()).apply();
+        return failed == null ? "자동 저장했습니다." : "자동 저장 실패(" + failed + "). '다른 위치에 저장'을 누르세요.";
     }
 
     String keepError(Throwable e) {          // 실패 기록을 파일로 남겨 나중에도 볼 수 있게
