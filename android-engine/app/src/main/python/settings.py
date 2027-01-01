@@ -46,7 +46,7 @@ def _convert(key, label, text):
         raise ValueError(f"'{label}' 값은 0 이상이어야 합니다.")
     if key in ("asr_window_s", "asr_step_s", "scene_s") and v <= 0:
         raise ValueError(f"'{label}' 값은 0보다 커야 합니다.")
-    if key in ("rest_s", "ear_rest_s", "rest_jitter_s", "scene_fade_s", "tail_silence_s", "blow_resume_s") and v > 600:
+    if key in ("rest_s", "ear_rest_s", "rest_jitter_s", "scene_fade_s", "tail_silence_s", "blow_resume_s", "flow_pause_s") and v > 600:
         raise ValueError(f"'{label}' 값은 600초 이하로 넣어 주세요.")
     if key == "brain_count" and v > 1000:
         raise ValueError(f"'{label}' 값은 1000 이하로 넣어 주세요.")

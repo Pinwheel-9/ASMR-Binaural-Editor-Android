@@ -16,7 +16,8 @@ FIELDS = {
   ("bright_hi", "높은 소리 순위: 이 이하", 100, "낮출수록 먹먹하고 낮은 소리를 고릅니다. 100이면 끕니다."),
   ("pick_min", "방식 조건을 써도 적어도 남길 분량(%)", 30, "위 순위 조건에 맞는 곳이 이보다 적으면 범위를 조금씩 넓힙니다. 크게 하면 결과가 길어지고 조건은 느슨해집니다."),
   ("keep_quiet_max_s", "남길 조용한 구간의 최대 길이(초)", 60, "'조용한 부분 그대로 틀기'에서 핥기 사이의 조용한 곳이 이보다 길면 남기지 않습니다."),
-  ("flow_gap_s", "원본 템포: 남길 무음 최대 길이(초)", 5, "'원본 템포로 이어 붙이기'에서 아무 소리도 없는 곳이 이보다 길면 이 길이까지만 남깁니다.")
+  ("flow_gap_s", "원본 템포: 남길 무음 최대 길이(초)", 5, "'원본 템포로 이어 붙이기'에서 아무 소리도 없는 곳이 이보다 길면 이 길이까지만 남깁니다."),
+  ("flow_pause_s", "원본 템포: 잘린 자리에 두는 틈(초)", 1, "대화·중앙 소리 등을 지워 끊긴 자리에서는 앞 소리를 서서히 줄이고 이만큼 쉰 뒤 다음 소리를 서서히 키웁니다. 녹음에서 원래 붙어 있던 곳에는 넣지 않습니다. 음원 하나일 때만 쓰며, 0이면 틈을 두지 않습니다."),
  ],
  "지울 소리": [
   ("music_edge_min", "음악을 앞뒤 몇 분에서만 찾기", 0, "5면 처음 5분과 끝 5분에서만 음악을 찾아 지우고, 중간 부분은 음악 때문에 지우지 않습니다. 중간에 음악이 있는 작품이면 남습니다. 0이면 전체에서 찾습니다."),
@@ -109,7 +110,7 @@ FIELDS = {
 FOLDED = {"pre_s", "tail_s", "speech_merge_gap_s", "min_keep_s", "zone_prob", "zone_gap_s", "zone_pad_s",
           "center_min_s", "snap_s", "center_remove"}
 SECTIONS = {
- "남길 소리": (("원본 템포", "keep_flow flow_gap_s"), ("핥는 소리 고르기", "lick_only wave_on"), ("핥기 장면", "lick_join_s min_lick_s"), ("핥는 빠르기", "rate_max rate_min"),
+ "남길 소리": (("원본 템포", "keep_flow flow_pause_s flow_gap_s"), ("핥는 소리 고르기", "lick_only wave_on"), ("핥기 장면", "lick_join_s min_lick_s"), ("핥는 빠르기", "rate_max rate_min"),
             ("핥는 방식 (순위 0~100)", "tempo_lo tempo_hi sharp_lo sharp_hi long_lo long_hi bright_lo bright_hi pick_min"),
             ("조용한 부분", "keep_quiet keep_quiet_max_s")),
  "지울 소리": (("노래·배경음악", "music_on music_edge_min"), ("말소리", "tag_prob min_chars"),
@@ -129,7 +130,7 @@ SECTIONS = {
  "분석·GPU": (("분석에 쓸 장치", "use_gpu threads"), ("듣고 판단하는 기준", "silence_db hysteresis_db asr_window_s asr_step_s")),
 }
 FLAG_HELP = {
-"keep_flow": "말·노래·중앙 소리(뇌 핥기·키스)처럼 지울 소리만 빼고, 남은 소리를 녹음 순서대로 바로 이어 붙입니다. 빈 자리에 무음을 넣지 않고, 짧은 핥기와 핥기 사이의 숨도 살립니다.",
+"keep_flow": "말·노래·중앙 소리(뇌 핥기·키스)처럼 지울 소리만 빼고, 남은 소리를 녹음 순서대로 이어 붙입니다. 녹음에서 붙어 있던 소리는 그대로 두고 잘라낸 자리에만 짧은 틈을 두며, 짧은 핥기와 핥기 사이의 숨도 살립니다. 음원 하나일 때 '최소 장면(씬) 길이'를 넣으면 그보다 짧은 반대쪽 전환은 좌우를 뒤집어 옆 장면에 합칩니다.",
  "lick_alternate": "음원 하나일 때만 씁니다. 좌우를 겹치지 않고, 남긴 구간을 원본 소리 그대로(반대쪽 귀 포함) 씁니다. '원래 순서 그대로 겹치기'가 켜져 있으면 원본 순서에서 지울 장면만 빼고 미미후는 원래 자리에 둡니다. 끄면 왼쪽 장면과 오른쪽 장면을 번갈아 붙입니다. '한쪽이 많으면 반대쪽 귀로 옮기기'를 켜면 적은 쪽과 파형이 비슷한 장면의 좌우를 뒤집어 분량을 맞춥니다.",
  "brain_on": "뇌 핥기(脳舐め): 소리가 한쪽 귀에서 중앙을 지나 반대쪽 귀로 움직이게 만듭니다. 좌우 겹치기, 좌우 CV, 원본 번갈아 어디에서나 쓸 수 있습니다. 녹음에 원래 있던 중앙 소리를 지우는 설정과는 별개입니다.",
  "fill_short": "한쪽 분량이 모자라면 그쪽 소리를 잘 이어지는 곳부터 다시 붙여 긴 쪽 길이에 맞춥니다. 켜면 반대쪽 귀로 옮기지 않습니다.",
@@ -159,7 +160,7 @@ PRESET_COMMON = dict(**EDGES, **SHARED,     # 예전에 만든 프리셋에도 �
                      ear_rest_s="0", scene_fade_s="5", min_scene_s="200", min_scene_jitter_s="100", pair_unit_s="0", rest_jitter_s="0", keep_quiet=False,
                      lick_alternate=False, brain_on=False, brain_move_s="5", brain_hold_s="10",
                      brain_jitter_s="0", brain_center_s="0", brain_width="100", brain_count="0",
-                     keep_flow=False, flow_gap_s="5")
+                     keep_flow=False, flow_gap_s="5", flow_pause_s="1")
 PRESET_BUILTIN = dict(quiet_edges=True, lick_only=True)
 _BASE = dict(keep_order=False, pair_window="3", pair_stay="3", **{**PRESET_COMMON, "ear_rest_s": "1.5", "keep_quiet": True},
              **PRESET_BUILTIN)
@@ -168,7 +169,7 @@ PRESETS = {n: {**_BASE, **v} for n, v in (
     ("원래 순서 그대로", dict(keep_order=True)),
     ("좌우 균형 우선", dict(pair_window="4", pair_stay="0", ear_rest_s="0", xfade_s="2", pair_unit_s="15", blow_after_s="0")),
     ("원본 템포", dict(keep_order=True, lick_alternate=True, keep_flow=True, quiet_edges=False, keep_quiet=False,
-                     min_lick_s="0", ear_rest_s="0", blow_after_s="0", min_scene_s="0", min_scene_jitter_s="0")),
+                     min_lick_s="10", ear_rest_s="0", blow_after_s="0", min_scene_s="0", min_scene_jitter_s="0")),
     ("수면", dict(keep_order=True, ceiling="-8.0",
                          out_gain_db="-3",
                          blow_gap_min_s="20", blow_gap_max_s="35", blow_gain_db="-6",
@@ -185,7 +186,7 @@ PRESETS = {n: {**_BASE, **v} for n, v in (
     ("단일 음성 잡음 제거", dict(keep_order=True, lick_alternate=True, lick_only=False)),
     ("뇌 핥기", dict(keep_order=True, lick_alternate=True, lick_only=True, brain_on=True, brain_hold_s="0", ear_rest_s="0")))}
 DEFAULT_PRESET = next(iter(PRESETS))
-PRESET_NOTES = {"원본 템포": "말·노래·중앙 소리(뇌 핥기·키스)만 지우고 미미나메와 바람을 녹음 순서대로 바로 이어 붙입니다. 음원 하나와 좌우 CV 모두 됩니다.",
+PRESET_NOTES = {"원본 템포": "말·노래·중앙 소리(뇌 핥기·키스)만 지우고 미미나메와 바람을 녹음 순서대로 이어 붙입니다. 음원 하나와 좌우 CV 모두 됩니다.",
                 "단일 음성 잡음 제거": "녹음된 좌우 소리를 그대로 두고, 말·노래·중앙 소리(뇌 핥기·키스)·무음 구간만 지워 원래 순서로 잇습니다. 음원이 하나인 항목에만 쓸 수 있습니다. 한쪽만 소리 나게 만드는 기능은 아니며, 한쪽이 많으면 일부 장면의 좌우를 뒤집어 맞춥니다. 손·숨소리까지 지우려면 '미미나메(귀 핥기)만 남기기'를 켜세요.",
                 "뇌 핥기": "음원 하나를 원본 순서로 이어 붙이고, 소리가 양쪽 귀를 계속 왕복합니다(5초). 좌우 CV 항목에서는 두 음원을 겹친 결과가 왕복합니다.",
                 "미미후 많이": "바람이 들어갈 자리를 많이 만들려고 최소 장면 길이를 0초로 둡니다. 늘리면 미미후가 줄어듭니다.",
