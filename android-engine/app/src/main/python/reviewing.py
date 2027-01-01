@@ -1,7 +1,7 @@
 """검토: list.json 읽기와 넣고 뺀 것 → 구간 설정. 규칙은 PC판 review.py."""
 import json
 from pathlib import Path
-import review
+import review, ear_ranges
 def _read(d): return json.loads((Path(d)/'_preview'/'list.json').read_text('utf-8'))
 def load(d, segs='', labels=''):
     data, segs, labels = _read(d), json.loads(segs or '{}'), json.loads(labels or '[]')
@@ -20,7 +20,7 @@ def apply(d, segs, labels, changes):     # changes: {행 번호: {"k": 판정, "
             if c['on'] and kind == '미미후' and row['who'] != '원본': kind = '손+미미나메'
             segs, labels = review.choose(segs, row, c['on'], kind), review.relabel(labels, row, kind)
     return json.dumps(dict(segs=segs, labels=labels), ensure_ascii=False)
-def ranges(segs, off, on, duo):          # 시간으로 직접 빼기·넣기 (PC판의 지울·남길 구간 칸)
+def ranges(segs, off, on, duo, blow_on='', blow_off='', ears=''):          # 시간으로 직접 빼기·넣기 (PC판의 지울·남길 구간 칸)
     segs = json.loads(segs or '{}')
     text = lambda v: [f'{review.clock(a)}-{review.clock(b)}' for a, b in v]
     for raw, add, other in ((off, 'remove_segments', 'keep_segments'), (on, 'keep_segments', 'remove_segments')):
@@ -33,4 +33,42 @@ def ranges(segs, off, on, duo):          # 시간으로 직접 빼기·넣기 (P
             for side in (('_left', '_right') if duo else ('',)):
                 segs[add+side] = text(review.join(review.parse(segs.get(add+side, [])) + [(a, b)]))
                 segs[other+side] = text(review.cut(review.parse(segs.get(other+side, [])), a, b))
+    split = lambda raw: [s.strip() for s in raw.replace('~', '-').replace('\n', ',').split(',') if s.strip()]
+    for raw, add, other in ((blow_on, 'blow_segments', 'blow_exclude'), (blow_off, 'blow_exclude', 'blow_segments')):
+        for s in split(raw):
+            try:
+                a, b = review.parse([s])[0]
+                if not a < b: raise ValueError
+            except ValueError: raise ValueError(f'구간 형식을 확인해 주세요: {s} (예: 1:20-1:30)')
+            segs[add] = text(review.join(review.parse(segs.get(add, [])) + [(a, b)]))
+            segs[other] = text(review.cut(review.parse(segs.get(other, [])), a, b))
+    new = split(ears)
+    if new:
+        ear_ranges.parse(new)                     # 형식이 틀리면 여기서 ValueError
+        segs['ear_segments'] = segs.get('ear_segments', []) + new
     return json.dumps(segs, ensure_ascii=False)
+
+
+def questions(d, segs='', labels=''):      # 학습 문제: 내가 바꾼 행, 애매한 행(최대 30), 확실한 행 조금(PC판 학습 창과 같은 생각)
+    import random
+    data, raw = json.loads(load(d, segs, labels)), _read(d)['rows']
+    rows, asked = data['rows'], review.NAMES[:11]
+    def doubt(r):
+        p, s = r.get('p'), 0
+        if p is not None: s = abs(float(review.RULE.get(r['k'], False)) - p)
+        return max(s, .5) if '애매' in r.get('note', '') else s
+    usable = [i for i, r in enumerate(rows) if r['k'] in asked and r['k'] != '미미후' and r['b'] - r['a'] >= 3]
+    mine = [i for i, r in enumerate(rows) if r['k'] != raw[i]['k']]
+    hard = sorted((i for i in usable if i not in mine and doubt(rows[i]) >= .3), key=lambda i: -doubt(rows[i]))[:30]
+    rest = [i for i in usable if i not in mine and i not in hard]
+    mix = random.Random(len(rows)).sample(rest, min(len(rest), max(5, (len(mine) + len(hard)) // 3)))
+    out = []
+    for i in mine + hard + mix:
+        r = rows[i]; mid = (r['a'] + r['b']) / 2
+        for path, start, dur in data['src'].get(r['who'], []):
+            if start <= mid < start + dur and dur >= 6:
+                local = round(min(max(mid - 3 - start, 0), dur - 6), 1)
+                key = path.split('/in/', 1)[-1]
+                out.append(dict(key=key, file=key.rsplit('/', 1)[-1], start=local, at=start + local, who=r['who'], kind=r['k']))
+                break
+    return json.dumps(dict(items=out, choices=[dict(name=n, shown=review.shown(n)) for n in asked]), ensure_ascii=False)

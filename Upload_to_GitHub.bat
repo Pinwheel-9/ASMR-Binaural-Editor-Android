@@ -10,7 +10,9 @@ if not exist "%DIR%\.git" git clone -c core.autocrlf=false "%REPO%" "%DIR%" || g
 cd /d "%DIR%" || goto fail
 git pull --ff-only || goto fail
 echo Using %ZIP%
-"%SystemRoot%\System32\tar.exe" -xf "%ZIP%" -C "%DIR%" || goto fail
+set "STRIP="
+"%SystemRoot%\System32\tar.exe" -tf "%ZIP%" | findstr /b /c:"ASMR-Android-project/" >nul && set "STRIP=--strip-components=1"
+"%SystemRoot%\System32\tar.exe" -xf "%ZIP%" -C "%DIR%" %STRIP% || goto fail
 git config user.name >nul || git config user.name "Pinwheel-9"
 git config user.email >nul || git config user.email "Pinwheel-9@users.noreply.github.com"
 git add -A

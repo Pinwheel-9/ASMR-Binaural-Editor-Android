@@ -22,6 +22,21 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     static class Job {                       // 대기열 한 칸. 목록은 화면 스레드에서만 바꿈
         final Intent in; int state; boolean old; String message = "", saved = ""; File file; File[] files;   // state: 0 대기, 1 진행, 2 끝
         Job(Intent i) { in = i; }
+        private final StringBuilder log = new StringBuilder();          // 진행 로그(PC판의 '진행 상황' 칸)
+        private String phase = ""; private int usable; private long begin;
+        synchronized void start() { begin = SystemClock.elapsedRealtime(); }
+        synchronized void add(String line) {          // 시작부터 지난 시간과 함께 쌓음
+            int now = cores();
+            if (now > 0 && now != usable) { String was = usable == 0 ? "" : usable + "개 → "; usable = now; put("쓸 수 있는 코어 " + was + now + "개"); }
+            put(line);
+        }
+        private void put(String line) {
+            long s = (SystemClock.elapsedRealtime() - begin) / 1000;
+            log.append(String.format(java.util.Locale.US, "%02d:%02d  ", s / 60, s % 60)).append(line).append('\n');
+            if (log.length() > 60000) log.delete(0, log.indexOf("\n", log.length() - 50000) + 1);          // 오래된 줄부터 버림
+        }
+        synchronized boolean phase(String name) { if (name.equals(phase)) return false; phase = name; return true; }
+        synchronized String log() { return log.toString(); }
         boolean bench() { return "bench".equals(in.getAction()); }
         boolean sample() { return in.getBooleanExtra("sample", false); }
         boolean dictate() { return in.getBooleanExtra("dictate", false); }
@@ -38,11 +53,23 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     public class Step {
         public void step(final String s) { say("처리 중 " + s.replaceFirst(" ", "% ")); }
         public void check() { if (cancel) throw new RuntimeException("취소했습니다"); }
+        public void line(final String s) { Job job = current; if (job != null) job.add("  " + s.replaceAll("/data/(user/\\d+|data)/[\\w.]+/(cache|files)/", "")); }          // 앱 안의 긴 경로는 줄임
+    }
+
+    static int cores() {          // 지금 이 앱이 쓸 수 있는 코어 수. 못 읽으면 0
+        try (BufferedReader r = new BufferedReader(new FileReader("/proc/self/status"))) {
+            for (String l; (l = r.readLine()) != null; ) if (l.startsWith("Cpus_allowed_list:")) {
+                int n = 0;
+                for (String part : l.substring(18).trim().split(",")) { String[] ends = part.split("-"); n += Integer.parseInt(ends[ends.length - 1]) - Integer.parseInt(ends[0]) + 1; }
+                return n;
+            }
+        } catch (Exception e) {}
+        return 0;
     }
 
     static void cancelNow() {          // 돌고 있는 ffmpeg 까지 바로 끝냄. 작업이 멈출 때까지 새로 뜨는 것도 끝냄
         final Job job = current; if (job == null) return;
-        cancel = true; status = "취소하는 중…";
+        cancel = true; status = "취소하는 중…"; job.add("취소하는 중…");
         new Thread(() -> {
             while (cancel && current == job) {
                 Kill.children(android.os.Process.myPid(), android.os.Process::killProcess);
@@ -85,7 +112,14 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
 
     void say(String s) {          // 진행 알림마다 취소 여부도 확인
         if (cancel) throw new RuntimeException("취소했습니다");
-        status = s; notes().notify(1, note(s, true)); }
+        status = s; notes().notify(1, note(s, true));
+        Job job = current;
+        if (job != null) {          // 단계가 바뀔 때만 로그에 한 줄
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^처리 중 \\d+% (.*)").matcher(s);
+            String name = (m.find() ? m.group(1) : s).trim();
+            if (job.phase(name)) job.add("▶ " + name);
+        }
+    }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         notes().createNotificationChannel(new NotificationChannel(CHANNEL, "처리 상태", NotificationManager.IMPORTANCE_LOW));
@@ -112,6 +146,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         current = found; busy = found != null; version++;
         if (found == null) { stopForeground(true); stopSelf(); return; }
         found.state = 1; fresh = first; status = "준비 중…";
+        found.start(); found.add("시작 · " + found.title());
         final Job job = found; final Intent intent = found.in;
         final java.util.List<Uri> uris = new java.util.ArrayList<>();
         android.content.ClipData clip = intent.getClipData();
@@ -141,6 +176,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
             new Handler(Looper.getMainLooper()).post(() -> {
                 boolean stopped = cancel, last = true, failed = end.startsWith("실패");
                 job.state = 2; job.message = end;
+                job.add(end.split("\n\n")[0]);
                 if (!bench && !stopped && !failed) { job.file = result; job.files = results; job.saved = getSharedPreferences("work", MODE_PRIVATE).getString("saved", ""); }
                 lock.release();
                 for (Job x : jobs) if (x.state == 0) last = false;

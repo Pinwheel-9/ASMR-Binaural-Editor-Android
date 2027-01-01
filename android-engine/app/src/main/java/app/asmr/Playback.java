@@ -20,6 +20,21 @@ public class Playback extends Service {          // 결과 재생: 상태창 미
         else if (change == AudioManager.AUDIOFOCUS_LOSS) pause();                                                                // 유튜브·음악: 멈춘 채로
     };
     MediaSession session; boolean shown;
+    static boolean loop; static int sleepMin;
+    static final Handler later = new Handler(Looper.getMainLooper());
+    static final Runnable sleep = () -> { sleepMin = 0; pause(); };
+    static void repeat() { loop = !loop; if (player != null) player.setLooping(loop); }
+    static void timer() {          // 끔 → 15 → 30 → 60 → 90분
+        sleepMin = sleepMin == 0 ? 15 : sleepMin == 15 ? 30 : sleepMin == 30 ? 60 : sleepMin == 60 ? 90 : 0;
+        later.removeCallbacks(sleep); if (sleepMin > 0) later.postDelayed(sleep, sleepMin * 60000L);
+    }
+    static void remember() {          // 이어 듣기: 음원마다 멈춘 위치
+        if (player == null || app == null) return;
+        int at = player.getCurrentPosition(), length = player.getDuration();
+        SharedPreferences.Editor e = app.getSharedPreferences("pos", MODE_PRIVATE).edit();
+        if (at > 5000 && at < length - 5000) e.putString(key, at + ":" + length); else e.remove(key);
+        e.apply();
+    }
     final BroadcastReceiver unplugged = new BroadcastReceiver() { @Override public void onReceive(Context c, Intent i) { pause(); } };
 
     static AudioFocusRequest ask(Context c, int kind, AudioManager.OnAudioFocusChangeListener l) {
@@ -35,7 +50,9 @@ public class Playback extends Service {          // 결과 재생: 상태창 미
         MediaPlayer p = new MediaPlayer();
         try { p.setAudioAttributes(SOUND); p.setWakeMode(app, PowerManager.PARTIAL_WAKE_LOCK); p.setDataSource(app, from); p.prepare(); }
         catch (IOException | RuntimeException e) { p.release(); stop(); throw e; }
-        p.seekTo(at); p.setOnCompletionListener(m -> pause()); p.setOnSeekCompleteListener(m -> show());
+        String[] last = app.getSharedPreferences("pos", MODE_PRIVATE).getString(k, "").split(":");
+        if (at == 0 && last.length == 2 && Integer.parseInt(last[1]) == p.getDuration()) at = Integer.parseInt(last[0]);
+        p.setLooping(loop); p.seekTo(at); p.setOnCompletionListener(m -> pause()); p.setOnSeekCompleteListener(m -> show());
         player = p; key = k; title = name;
         play();
         if (on == null) app.startForegroundService(new Intent(app, Playback.class));
@@ -48,12 +65,12 @@ public class Playback extends Service {          // 결과 재생: 상태창 미
         show();
     }
     static void halt() { if (playing()) player.pause(); show(); }
-    static void pause() { resume = false; halt(); if (app != null) give(app, held); held = null; }
+    static void pause() { resume = false; halt(); remember(); if (app != null) give(app, held); held = null; }
     static void toggle() { if (playing()) pause(); else play(); }
     static void seek(int ms) { if (player != null) player.seekTo(Math.max(0, Math.min(player.getDuration(), ms))); }
     static void skip(int ms) { if (player != null) seek(player.getCurrentPosition() + ms); }
     static void release() {
-        resume = false; if (app != null) give(app, held); held = null;
+        remember(); resume = false; if (app != null) give(app, held); held = null;
         if (player != null) { player.release(); player = null; }
         key = "";
     }

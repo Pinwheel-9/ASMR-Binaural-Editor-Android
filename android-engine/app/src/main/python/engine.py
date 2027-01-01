@@ -1,5 +1,5 @@
 """PC판 build.py 를 그대로 부름. 말소리 인식·소리 분류는 sherpa_onnx.py 를 거쳐 안드로이드 라이브러리를 씀."""
-import contextlib, errno, io, json, os, re, sys, tempfile, time, traceback
+import contextlib, errno, io, json, os, re, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -11,14 +11,28 @@ import detect, build, settings, learned, ear, learn_files
 def spent():                                     # 이 앱과 ffmpeg 가 지금까지 쓴 CPU 시간(초)
     return sum(os.times()[:4])
 
+class Lines:                                     # 출력된 글을 줄 단위로 화면의 진행 로그에 보냄
+    part = ''
+    def __init__(self, cb):
+        self.send = getattr(cb, 'line', None); self.lock = threading.Lock()
+    def feed(self, s):
+        if self.send is None: return
+        with self.lock:
+            *done, self.part = (self.part + s).replace('\r', '\n').split('\n')
+            for line in done:
+                for old, new in PHONE: line = line.replace(old, new)
+                if line.strip() and not line.startswith('@@') and not self.skip(line): self.send(line.rstrip())
+    def skip(self, line): return line == 'GPU_OK' or '받아쓰는 중' in line
+
 def cores():                                     # 지금 이 앱이 쓸 수 있는 코어 수
     try: return len(os.sched_getaffinity(0))
     except (AttributeError, OSError): return os.cpu_count() or 1
 
 class Log(io.StringIO):                          # '@@진행률 단계' 줄을 화면으로 보냄
-    cb = None
-    def __init__(self):
+    cb = None; lines = None
+    def __init__(self, cb=None):
         super().__init__(); self.marks = []; self.mark('준비(소리 풀기 등)')
+        if cb is not None: self.cb = cb; self.lines = Lines(cb)
     def mark(self, name):                        # 단계가 바뀐 시각, 그때까지 쓴 CPU 시간
         self.marks.append((time.time(), spent(), name, cores()))
     def write(self, s):
@@ -26,6 +40,7 @@ class Log(io.StringIO):                          # '@@진행률 단계' 줄을 �
             name = s[2:].strip().partition(' ')[2]
             if name != self.marks[-1][2]: self.mark(name)
             if self.cb is not None: self.cb.step(s[2:].strip())
+        elif self.lines is not None: self.lines.feed(s)
         return super().write(s)
     def times(self):                             # 단계별로 걸린 시간과 동시에 쓴 코어 수
         total = {}
@@ -115,7 +130,7 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
     sys.argv = ['build.py', '--mode', 'sample' if sample else 'full', *(['--left', str(src), '--right', str(right)] if right else ['--source', str(src)]), '--out', str(out),
                 '--temp', str(work), '--params', str(params), *extra, *(['--split'] if split and not sample else [])]
     old = set((Path(out)/'audio').rglob('*.' + fmt))
-    log = Log(); log.cb = cb
+    log = Log(cb)
     try:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), measured(log), tagging(int(tag_threads)): build.main()
     except BaseException as x:
@@ -133,7 +148,7 @@ def join(files, out, work, ffmpeg, models, cb=None, chosen='', fast=False, level
     params = Path(work)/'params.json'; params.write_text(json.dumps(P), 'utf-8')
     sys.argv = ['build.py', '--concat', *files.split('\n'), '--out', str(out), '--temp', str(work), '--params', str(params),
                 *extra[:4], *(['--fast'] if fast else []), *(['--level'] if level else [])]
-    log = Log(); log.cb = cb
+    log = Log(cb)
     try:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log): build.main()
     except BaseException as x:
@@ -143,8 +158,9 @@ def join(files, out, work, ffmpeg, models, cb=None, chosen='', fast=False, level
     return str(max(made, key=lambda f: f.stat().st_size)) + '\n' + log.getvalue()[-1500:]
 
 class Said(io.StringIO):                        # 받아쓰기 출력 → 진행률
-    def __init__(self, cb): super().__init__(); self.cb = cb
+    def __init__(self, cb): super().__init__(); self.cb = cb; self.lines = Lines(cb)
     def write(self, s):
+        self.lines.feed(s)
         m = re.search(r'받아쓰는 중 (\d+)%', s)
         if self.cb is not None and m: self.cb.step(f'{m[1]} 받아쓰는 중')
         elif self.cb is not None and '말이 있는 곳' in s: self.cb.step('0 말이 있는 곳 찾는 중')

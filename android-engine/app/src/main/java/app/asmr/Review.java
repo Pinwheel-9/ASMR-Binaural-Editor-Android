@@ -44,13 +44,14 @@ class Review extends BaseAdapter {      // 검토 창: 행마다 포함 체크, 
         for (int i = 0; i < FILTERS.length; i++) {
             final int n = i;
             chips[i] = app.make(FILTERS[i], false, v -> { filter = n; fill(); });
-            chips[i].setPadding(0, 0, 0, 0); chips[i].setTextSize(13);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, app.dp(42), 1); p.setMargins(app.dp(3), app.dp(6), app.dp(3), 0); bar.addView(chips[i], p);
+            chips[i].setPadding(0, 0, 0, 0); chips[i].setTextSize(12); chips[i].setMinWidth(0); chips[i].setMinimumWidth(0);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, app.dp(38), 1); p.setMargins(app.dp(3), app.dp(6), app.dp(3), 0); bar.addView(chips[i], p);
         }
         summary = app.text(root, "", 13, Main.SUB); summary.setPadding(app.dp(4), app.dp(8), 0, app.dp(4));
-        ListView list = new ListView(app); list.setAdapter(this); root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        root.addView(app.make("바꾼 대로 다시 만들기", true, v -> apply()), -1, app.dp(54));
-        dialog = new Dialog(app, android.R.style.Theme_Material_NoActionBar);
+        app.tip(root, Ui.BULB, "행을 누르면 넣기·빼기, 색 글자(▾)를 누르면 판정 바꾸기, ▶ 로 그 부분만 듣습니다.", Main.ACCENT);
+        ListView list = new ListView(app); list.setAdapter(this); list.setDivider(null); list.setDividerHeight(app.dp(6)); root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(app.make("바꾼 대로 다시 만들기", true, v -> apply()), -1, app.dp(48));
+        dialog = new Dialog(app, R.style.App_Main);
         dialog.setContentView(root);
         dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         dialog.setOnKeyListener((d, key, e) -> {          // 뒤로 가기로 닫을 때도 바꾼 내용을 확인
@@ -118,7 +119,7 @@ class Review extends BaseAdapter {      // 검토 창: 행마다 포함 체크, 
         at.clear();
         for (int i = 0; i < rows.length(); i++)
             if (filter == 0 || (filter == 1 && row(i).optString("note").contains("애매")) || (filter == 2 && on(i)) || (filter == 3 && !on(i))) at.add(i);
-        for (int i = 0; i < chips.length; i++) { chips[i].setBackground(app.shape(i == filter ? Main.ACCENT : Main.SOFT)); chips[i].setTextColor(i == filter ? Main.BG : Main.TEXT); }
+        for (int i = 0; i < chips.length; i++) { chips[i].setBackground(app.skin(i == filter)); chips[i].setTextColor(i == filter ? Main.BG : Main.TEXT); }
         count(); notifyDataSetChanged();
     }
     void count() {
@@ -162,14 +163,14 @@ class Review extends BaseAdapter {      // 검토 창: 행마다 포함 체크, 
         Holder v;
         if (old == null) {
             v = new Holder();
-            LinearLayout line = app.row(); line.setGravity(Gravity.CENTER_VERTICAL); line.setPadding(0, app.dp(6), 0, app.dp(6));
+            LinearLayout line = app.row(); line.setGravity(Gravity.CENTER_VERTICAL); line.setPadding(app.dp(4), app.dp(6), app.dp(8), app.dp(6)); line.setBackground(Ui.box(app, Main.CARD, 14, Ui.LINE));
             v.box = new CheckBox(app); v.box.setFocusable(false); line.addView(v.box);
             LinearLayout mid = app.column(); line.addView(mid, new LinearLayout.LayoutParams(0, -2, 1));
             v.time = app.text(mid, "", 13, Main.SUB);
             v.kind = app.text(mid, "", 15, Main.ACCENT); v.kind.setPadding(0, app.dp(4), app.dp(12), app.dp(4));
             v.note = app.text(mid, "", 12, Main.SUB);
             v.play = app.make("▶", false, null); v.play.setMinWidth(0); v.play.setMinimumWidth(0); v.play.setFocusable(false);
-            line.addView(v.play, new LinearLayout.LayoutParams(app.dp(52), app.dp(46)));
+            line.addView(v.play, new LinearLayout.LayoutParams(app.dp(44), app.dp(42)));
             line.setTag(v); old = line;
         } else v = (Holder) old.getTag();
         JSONObject r = row(i);

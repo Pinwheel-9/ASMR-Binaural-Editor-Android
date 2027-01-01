@@ -14,6 +14,7 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
     String preset, format, kbps;
     String page;                                 // 보고 있는 분류. null 이면 첫 화면
     int homeY;                                   // 첫 화면에서 보던 위치
+    String shownPage = "";
     TextView note;
     ScrollView scroll;
 
@@ -70,12 +71,12 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
     }
     <T extends View> T round(T v, int color) {
         android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-        g.setColor(color); g.setCornerRadius(48); v.setBackground(g); v.setPadding(40, 24, 40, 32); return v;
+        g.setColor(color); g.setCornerRadius(dp(18)); g.setStroke(Math.max(1, dp(1)), Ui.LINE); v.setBackground(g); v.setPadding(dp(14), dp(10), dp(14), dp(12)); return v;
     }
     LinearLayout card(LinearLayout box) {
         LinearLayout c = new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.topMargin = 36; box.addView(c, p);
-        return round(c, Main.CARD);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.topMargin = dp(10); box.addView(c, p);
+        return round(c, Main.GLASS);
     }
     interface Picked { void pick(int i) throws JSONException; }
     void spinner(LinearLayout box, String[] shown, final int at, final Picked done) {
@@ -127,6 +128,9 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
         if (it.getBoolean("flag")) {
             final boolean invert = it.getBoolean("invert");
             Switch s = new Switch(this); s.setContentDescription(name);
+            int[][] states = {{android.R.attr.state_checked}, {}};
+            s.setThumbTintList(new android.content.res.ColorStateList(states, new int[]{Main.ACCENT, 0xFFCFC9E0}));
+            s.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{0x88B69CFF, 0x44FFFFFF}));
             s.setChecked(Boolean.parseBoolean(String.valueOf(now)) != invert);
             s.setOnCheckedChangeListener((b, on) -> { set(key, on != invert); t.setTextColor(own.has(key) ? Main.ACCENT : Main.TEXT); });
             line.addView(s);
@@ -169,12 +173,15 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
         if (group == null) { page = null; home(box, groups); } else category(box, group);
         setTitle(page == null ? "설정" : page);
         if (getActionBar() != null) getActionBar().setDisplayHomeAsUpEnabled(true);
-        scroll = new ScrollView(this); scroll.addView(box); setContentView(scroll);
+        scroll = new ScrollView(this); scroll.addView(box);
+        FrameLayout back = new FrameLayout(this); back.addView(new Ui.Blobs(this), -1, -1); back.addView(scroll, -1, -1); setContentView(back);
         box.requestFocus();
         scroll.post(() -> scroll.scrollTo(0, y));
+        if (!java.util.Objects.equals(page, shownPage)) { shownPage = page; Ui.enter(box); }          // 분류를 옮길 때만 움직임
     }
 
     void home(LinearLayout box, JSONArray groups) throws JSONException {          // 자주 쓰는 것 + 분류 목록
+        TextView help = label(box, "항목 이름(ⓘ)을 누르면 설명이 나옵니다. 색이 바뀐 항목은 직접 고친 값입니다.", 12); help.setPadding(dp(4), dp(8), dp(4), 0);
         LinearLayout c = card(box);
         label(c, "프리셋", 17);
         JSONArray presets = schema.getJSONArray("presets");
@@ -211,15 +218,15 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
                 for (int k = 0; k < items.length(); k++) if (own.has(items.getJSONObject(k).getString("key"))) changed++;
             }
             LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL); round(row, Main.CARD);
-            row.setPadding(dp(18), 0, dp(16), 0); row.setMinimumHeight(dp(56));
+            row.setPadding(dp(16), 0, dp(16), 0); row.setMinimumHeight(dp(50));
             LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2); gap.topMargin = dp(8); box.addView(row, gap);
-            TextView t = new TextView(this); t.setText(title); t.setTextSize(16); t.setTextColor(Main.TEXT); row.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView t = new TextView(this); t.setText(title); t.setTextSize(14); t.setTextColor(Main.TEXT); row.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
             TextView n = new TextView(this); n.setText((changed > 0 ? "바꿈 " + changed + "  " : "") + "›"); n.setTextSize(changed > 0 ? 14 : 20);
             n.setTextColor(changed > 0 ? Main.ACCENT : Main.SUB); row.addView(n);
-            row.setOnClickListener(v -> go(title));
+            row.setBackground(Ui.ripple(row.getBackground())); row.setOnClickListener(v -> go(title)); Ui.press(row);
         }
 
-        Button reset = new Button(this); reset.setText("고친 값을 프리셋대로 되돌리기"); round(reset, Main.SOFT).setAllCaps(false);
+        Button reset = new Button(this); reset.setText("고친 값을 프리셋대로 되돌리기"); round(reset, Main.SOFT).setAllCaps(false); reset.setTextSize(14); reset.setTextColor(Main.TEXT); Ui.press(reset);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2); gap.topMargin = dp(20); box.addView(reset, gap);
         reset.setOnClickListener(v -> {
             own = new JSONObject();
