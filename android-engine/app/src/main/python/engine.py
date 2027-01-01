@@ -1,12 +1,47 @@
 """PC판 build.py 를 그대로 부름. 말소리 인식·소리 분류는 sherpa_onnx.py 를 거쳐 안드로이드 라이브러리를 씀."""
-import contextlib, errno, io, json, os, re, sys, tempfile, threading, time, traceback
+import contextlib, errno, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
 for _m in ("tkinter", "tkinter.ttk", "tkinter.font", "tkinter.messagebox", "tkinter.filedialog", "tkinter.simpledialog"):
     sys.modules[_m] = MagicMock()          # 안드로이드에는 tkinter 가 없음
 import numpy as np
-import detect, build, settings, learned, ear, learn_files
+import detect, build, settings, learned, ear, learn_files, wavefeat, music
+
+_idle, _since = [0.0], [None]                    # 멈춰 있던 시간의 합, 지금 멈춘 시각
+def clock():                                     # 멈춘 시간을 뺀 시계(단계별 시간용)
+    return (_since[0] or time.time()) - _idle[0]
+_lock = threading.Lock()
+
+def wait(cb):                                    # 일시정지: 새 계산을 시작하기 전에 여기서 기다림(돌던 조각은 끝냄)
+    paused = getattr(cb, 'paused', None)
+    if paused is None or not paused(): return
+    with _lock:                                  # 여러 작업 스레드가 함께 기다려도 시간은 한 번만 셈
+        if _since[0] is None: _since[0] = time.time()
+    while paused(): time.sleep(0.2)
+    with _lock:
+        if _since[0] is not None: _idle[0] += time.time() - _since[0]; _since[0] = None
+
+class Gate:                                      # 모델: 새 조각을 넣기 전에 기다림
+    def __init__(self, model, cb): self.model, self.cb = model, cb
+    def create_stream(self):
+        wait(self.cb); return self.model.create_stream()
+    def __getattr__(self, name): return getattr(self.model, name)
+
+@contextlib.contextmanager
+def pausable(cb):                                # 시간이 드는 계산(받아쓰기·소리 분류·파형)에 멈춤 지점을 둠
+    kept = [(m, n, getattr(m, n)) for m, n in ((detect, 'recognize'), (detect, 'tagger_for'), (wavefeat, 'features_and_diff'), (music, '_peaks'))]
+    recognize, tagger_for, features, peaks = (fn for _, _, fn in kept)
+    def rec(*a, **k): wait(cb); return recognize(*a, **k)
+    def tagger(*a, **k):
+        got = tagger_for(*a, **k); return None if got is None else Gate(got, cb)
+    def feats(*a, **k): wait(cb); return features(*a, **k)
+    def found(*a, **k): wait(cb); return peaks(*a, **k)
+    detect.recognize, detect.tagger_for, wavefeat.features_and_diff = rec, tagger, feats
+    music._peaks = found
+    try: yield
+    finally:
+        for m, n, fn in kept: setattr(m, n, fn)
 
 def spent():                                     # 이 앱과 ffmpeg 가 지금까지 쓴 CPU 시간(초)
     return sum(os.times()[:4])
@@ -34,17 +69,17 @@ class Log(io.StringIO):                          # '@@진행률 단계' 줄을 �
         super().__init__(); self.marks = []; self.mark('준비(소리 풀기 등)')
         if cb is not None: self.cb = cb; self.lines = Lines(cb)
     def mark(self, name):                        # 단계가 바뀐 시각, 그때까지 쓴 CPU 시간
-        self.marks.append((time.time(), spent(), name, cores()))
+        self.marks.append((clock(), spent(), name, cores()))
     def write(self, s):
         if s.startswith('@@'):
             name = s[2:].strip().partition(' ')[2]
             if name != self.marks[-1][2]: self.mark(name)
-            if self.cb is not None: self.cb.step(s[2:].strip())
+            if self.cb is not None: wait(self.cb); self.cb.step(s[2:].strip())
         elif self.lines is not None: self.lines.feed(s)
         return super().write(s)
     def times(self):                             # 단계별로 걸린 시간과 동시에 쓴 코어 수
         total = {}
-        end = (time.time(), spent())
+        end = (clock(), spent())
         for a, b in zip(self.marks, self.marks[1:] + [end]):
             t = total.setdefault(a[2], [0, 0]); t[0] += b[0] - a[0]; t[1] += b[1] - a[1]
         seen = [m[3] for m in self.marks]
@@ -52,12 +87,33 @@ class Log(io.StringIO):                          # '@@진행률 단계' 줄을 �
                          [f'{n} {w:.0f}초 (코어 {c/w:.1f}개 씀)' for n, (w, c) in total.items() if w >= 1])
 
 # 한 단계 이름에 뭉쳐 있던 일을 따로 잼. 함수가 하는 일은 그대로
+ENV = 2400                                        # 검토 파형 한 칸 = 0.05초(48kHz)
+def keep_waves(write_review):                    # 검토 목록을 만들 때 좌우 최댓값만 따로 저장
+    def call(a, P, srcs, *rest, **kw):
+        write_review(a, P, srcs, *rest, **kw)
+        try:
+            index = {}
+            for i, d in enumerate(srcs):
+                x, n = d['x'], len(d['x']) // ENV
+                env = np.zeros((n, 2), np.float32)
+                for s in range(0, n, 2000):
+                    e = min(n, s + 2000)
+                    env[s:e] = np.abs(x[s*ENV:e*ENV]).reshape(e - s, ENV, 2).max(axis=1)
+                top = float(env.max()) if n else 0
+                (a.listen/f'wave{i}.bin').write_bytes((np.sqrt(env / (top or 1)) * 255).astype(np.uint8).tobytes())
+                index[d['who']] = f'wave{i}.bin'
+            (a.listen/'waves.json').write_text(json.dumps(index, ensure_ascii=False), 'utf-8')
+        except (OSError, ValueError, MemoryError) as e:
+            print('파형 자료를 저장하지 못했습니다:', e)
+    return call
+
 PARTS = ((detect, 'decode', '분석용 소리 풀기'), (build, 'decode_raw', '편집용 소리 풀기'),
          (build, 'both_talk', '말인지 다시 확인'), (build, 'center_spans', '중앙 소리 찾기'), (build, 'lick_spans', '핥기 찾기'))
 
 @contextlib.contextmanager
 def measured(log):
-    kept = [(m, n, getattr(m, n)) for m, n, _ in PARTS]
+    kept = [(m, n, getattr(m, n)) for m, n, _ in PARTS] + [(build, 'write_review', build.write_review)]
+    build.write_review = keep_waves(build.write_review)
     def timed(fn, label):
         def call(*a, **k):
             before = log.marks[-1][2]; log.mark(label)
@@ -117,7 +173,7 @@ def setup(work, ffmpeg, models):                 # 임시 폴더, ffmpeg, 모델
         link.symlink_to(ffmpeg)
         os.environ['PATH'] = str(work) + os.pathsep + os.environ.get('PATH', '')
 
-def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threads=4, sample=False, right='', segs='', split=False, learn=''):
+def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threads=4, sample=False, right='', segs='', split=False, learn='', ask=False):
     setup(work, ffmpeg, models)
     learn_files.use(learn)
     P, extra, fmt, name = settings.build(chosen)      # 설정 화면에서 고른 프리셋·세부값·형식
@@ -127,14 +183,17 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
     if segs: P.update(json.loads(segs))
     if sample: P['sample_s'] = 120
     params = Path(work)/'params.json'; params.write_text(json.dumps(P), 'utf-8')
-    sys.argv = ['build.py', '--mode', 'sample' if sample else 'full', *(['--left', str(src), '--right', str(right)] if right else ['--source', str(src)]), '--out', str(out),
+    sys.argv = ['build.py', '--mode', 'analyze' if ask else 'sample' if sample else 'full', *(['--left', str(src), '--right', str(right)] if right else ['--source', str(src)]), '--out', str(out),
                 '--temp', str(work), '--params', str(params), *extra, *(['--split'] if split and not sample else [])]
     old = set((Path(out)/'audio').rglob('*.' + fmt))
     log = Log(cb)
     try:
-        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), measured(log), tagging(int(tag_threads)): build.main()
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), measured(log), tagging(int(tag_threads)), pausable(cb): build.main()
     except BaseException as x:
         raise failure(x, log)
+    if ask:                                      # 학습 문제: 검토 목록(_preview/list.json)만 남기고 미리듣기 음원은 지움
+        shutil.rmtree(Path(out)/'audio', ignore_errors=True)
+        return '\n' + log.times()
     made = sorted(set((Path(out)/'audio').rglob('*.' + fmt)) - old, key=lambda f: f.stat().st_size)
     if not made: raise RuntimeError('결과 음원이 없습니다.\n' + log.getvalue()[-2000:])
     picked = [made[-1]]
@@ -157,10 +216,33 @@ def join(files, out, work, ffmpeg, models, cb=None, chosen='', fast=False, level
     if not made: raise RuntimeError('결과 음원이 없습니다.\n' + log.getvalue()[-2000:])
     return str(max(made, key=lambda f: f.stat().st_size)) + '\n' + log.getvalue()[-1500:]
 
+def split(src, out, work, ffmpeg, models, cb=None, seconds=840):
+    """PC판 Split_Audio.bat 과 같음: 14분 조각(AAC 256k). 돌려주는 값: 조각 경로들(탭으로 구분)"""
+    setup(work, ffmpeg, models)
+    stem, total = Path(src).stem, build.duration(Path(src))
+    Path(out).mkdir(parents=True, exist_ok=True)
+    said = Path(work)/'split.log'
+    with open(said, 'w') as err:
+        p = subprocess.Popen(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', str(src), '-map', '0:a:0', '-c:a', 'aac', '-b:a', '256k', '-f', 'segment',
+                              '-segment_time', str(seconds), '-segment_start_number', '1', '-reset_timestamps', '1', '-progress', 'pipe:1',
+                              str(Path(out)/(stem.replace('%', '%%') + '_%03d.m4a'))], stdout=subprocess.PIPE, stderr=err, text=True)
+        try:
+            for line in p.stdout:
+                if cb is not None:
+                    cb.check()
+                    m = re.match(r'out_time_us=(\d+)', line)
+                    if m and total: cb.step(f'{min(99, int(int(m[1]) / 1e4 / total))} 음원 나누는 중')
+        except BaseException:          # 취소: ffmpeg 를 끄고 나감
+            p.kill(); raise
+        finally: p.wait()
+    if p.returncode: raise RuntimeError('음원을 나누지 못했습니다.\n\n' + said.read_text(errors='replace')[-1500:])
+    made = sorted(f for f in Path(out).iterdir() if f.name.startswith(stem + '_') and f.suffix == '.m4a')
+    return '\t'.join(map(str, made))
+
 class Said(io.StringIO):                        # 받아쓰기 출력 → 진행률
     def __init__(self, cb): super().__init__(); self.cb = cb; self.lines = Lines(cb)
     def write(self, s):
-        self.lines.feed(s)
+        wait(self.cb); self.lines.feed(s)
         m = re.search(r'받아쓰는 중 (\d+)%', s)
         if self.cb is not None and m: self.cb.step(f'{m[1]} 받아쓰는 중')
         elif self.cb is not None and '말이 있는 곳' in s: self.cb.step('0 말이 있는 곳 찾는 중')
@@ -169,9 +251,11 @@ class Said(io.StringIO):                        # 받아쓰기 출력 → 진행
 class Watched:                                  # 말 찾는 동안에도 취소가 되게
     def __init__(self, tagger, cb): self.tagger, self.cb = tagger, cb
     def create_stream(self):
+        wait(self.cb)
         if self.cb is not None: self.cb.check()
         return self.tagger.create_stream()
     def compute(self, s): return self.tagger.compute(s)
+    def __getattr__(self, name): return getattr(self.tagger, name)
 
 def dictate(src, work, ffmpeg, models, cb=None, threads=4):
     """음원의 말을 .txt 와 .srt 로. PC판 transcribe.py 를 그대로 씀. 돌려주는 값: 'txt 경로\\n줄 수'"""
@@ -186,7 +270,7 @@ def dictate(src, work, ffmpeg, models, cb=None, threads=4):
     log = Said(cb)
     try:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), ThreadPoolExecutor(detect.workers(P)) as pool:
-            base, count = transcribe.transcribe(Path(src), P, rec, Watched(tagger, cb), pool)
+            base, count = transcribe.transcribe(Path(src), P, Gate(rec, cb), Watched(tagger, cb), pool)
     except BaseException as x:
         raise failure(x, log)
     return f'{base}.txt\n{count}'

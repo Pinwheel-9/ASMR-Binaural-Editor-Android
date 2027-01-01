@@ -29,7 +29,7 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
             if (b != null) { page = b.getString("page"); homeY = b.getInt("homeY"); }
             render();
         } catch (Exception e) {
-            TextView t = new TextView(this); t.setText("설정을 열지 못했습니다: " + e.getMessage()); setContentView(t);
+            TextView t = new TextView(this); t.setText(Lang.t("설정을 열지 못했습니다: " + e.getMessage())); setContentView(t);
         }
     }
     @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putString("page", page); b.putInt("homeY", homeY); }
@@ -61,11 +61,11 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
         if (note == null) return;
         String text = presetValues().getString("note");
         if (custom()) text = "직접 고친 값이 있습니다(커스텀).\n" + text;
-        note.setText(text);
+        note.setText(Lang.t(text));
     }
 
     TextView label(LinearLayout box, String text, float size) {
-        TextView t = new TextView(this); t.setText(text); t.setTextSize(size); t.setPadding(0, 16, 0, 4);
+        TextView t = new TextView(this); t.setText(Lang.t(text)); t.setTextSize(size); t.setPadding(0, 16, 0, 4);
         t.setTextColor(size >= 17 ? Main.ACCENT : size <= 13 ? Main.SUB : Main.TEXT);
         box.addView(t); return t;
     }
@@ -121,13 +121,13 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
         Object now = own.has(key) ? own.get(key) : base(key);
         final String name = it.getString("label"), help = it.getString("help");
         LinearLayout line = new LinearLayout(this); line.setGravity(Gravity.CENTER_VERTICAL); line.setMinimumHeight(dp(52)); box.addView(line);
-        TextView t = new TextView(this); t.setText(help.isEmpty() ? name : name + "  ⓘ"); t.setTextSize(15); t.setTextColor(Main.TEXT); t.setPadding(0, dp(8), dp(12), dp(8));
+        TextView t = new TextView(this); t.setText(Lang.t(help.isEmpty() ? name : name + "  ⓘ")); t.setTextSize(15); t.setTextColor(Main.TEXT); t.setPadding(0, dp(8), dp(12), dp(8));
         line.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
         if (own.has(key)) t.setTextColor(Main.ACCENT);          // 직접 고친 항목
         TextView as = null;
         if (it.getBoolean("flag")) {
             final boolean invert = it.getBoolean("invert");
-            Switch s = new Switch(this); s.setContentDescription(name);
+            Switch s = new Switch(this); s.setContentDescription(Lang.t(name));
             int[][] states = {{android.R.attr.state_checked}, {}};
             s.setThumbTintList(new android.content.res.ColorStateList(states, new int[]{Main.ACCENT, 0xFFCFC9E0}));
             s.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{0x88B69CFF, 0x44FFFFFF}));
@@ -135,7 +135,7 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
             s.setOnCheckedChangeListener((b, on) -> { set(key, on != invert); t.setTextColor(own.has(key) ? Main.ACCENT : Main.TEXT); });
             line.addView(s);
         } else {
-            EditText e = new EditText(this); e.setText(String.valueOf(now)); e.setSingleLine(true); e.setGravity(Gravity.END); e.setContentDescription(name);
+            EditText e = new EditText(this); e.setText(String.valueOf(now)); e.setSingleLine(true); e.setGravity(Gravity.END); e.setContentDescription(Lang.t(name));
             e.setSelectAllOnFocus(true);
             e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED | InputType.TYPE_NUMBER_FLAG_DECIMAL);
             if (name.contains("초)")) { as = new TextView(this); as.setTextSize(12); as.setTextColor(Main.SUB); as.setGravity(Gravity.END); convert(as, String.valueOf(now)); }
@@ -160,7 +160,7 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
     static void convert(TextView t, String value) {          // 60초부터 "= 3분 20초"
         double v = 0;
         try { v = Double.parseDouble(value); } catch (NumberFormatException e) {}
-        t.setText(v >= 60 ? "= " + Main.span(Math.round(v)) : ""); t.setVisibility(v >= 60 ? View.VISIBLE : View.GONE);
+        t.setText(Lang.t(v >= 60 ? "= " + Main.span(Math.round(v)) : "")); t.setVisibility(v >= 60 ? View.VISIBLE : View.GONE);
     }
 
     void render() throws JSONException {
@@ -220,13 +220,13 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
             LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL); round(row, Main.CARD);
             row.setPadding(dp(16), 0, dp(16), 0); row.setMinimumHeight(dp(50));
             LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2); gap.topMargin = dp(8); box.addView(row, gap);
-            TextView t = new TextView(this); t.setText(title); t.setTextSize(14); t.setTextColor(Main.TEXT); row.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
-            TextView n = new TextView(this); n.setText((changed > 0 ? "바꿈 " + changed + "  " : "") + "›"); n.setTextSize(changed > 0 ? 14 : 20);
+            TextView t = new TextView(this); t.setText(Lang.t(title)); t.setTextSize(14); t.setTextColor(Main.TEXT); row.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView n = new TextView(this); n.setText(Lang.t((changed > 0 ? "바꿈 " + changed + "  " : "") + "›")); n.setTextSize(changed > 0 ? 14 : 20);
             n.setTextColor(changed > 0 ? Main.ACCENT : Main.SUB); row.addView(n);
             row.setBackground(Ui.ripple(row.getBackground())); row.setOnClickListener(v -> go(title)); Ui.press(row);
         }
 
-        Button reset = new Button(this); reset.setText("고친 값을 프리셋대로 되돌리기"); round(reset, Main.SOFT).setAllCaps(false); reset.setTextSize(14); reset.setTextColor(Main.TEXT); Ui.press(reset);
+        Button reset = new Button(this); reset.setText(Lang.t("고친 값을 프리셋대로 되돌리기")); round(reset, Main.SOFT).setAllCaps(false); reset.setTextSize(14); reset.setTextColor(Main.TEXT); Ui.press(reset);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2); gap.topMargin = dp(20); box.addView(reset, gap);
         reset.setOnClickListener(v -> {
             own = new JSONObject();
@@ -254,7 +254,7 @@ public class Options extends Activity {          // 설정 화면: 첫 화면에
                 .put("custom", custom()).put("values", own).toString();
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY, text).apply();
             String wrong = Python.getInstance().getModule("settings").callAttr("check", text).toString();
-            if (!wrong.isEmpty()) Toast.makeText(this, wrong, Toast.LENGTH_LONG).show();
+            if (!wrong.isEmpty()) Toast.makeText(this, Lang.t(wrong), Toast.LENGTH_LONG).show();
         } catch (JSONException e) { throw new RuntimeException(e); }
     }
 }

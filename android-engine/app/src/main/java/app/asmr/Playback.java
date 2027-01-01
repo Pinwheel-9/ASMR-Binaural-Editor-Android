@@ -79,7 +79,7 @@ public class Playback extends Service {          // 결과 재생: 상태창 미
 
     @Override public void onCreate() {
         super.onCreate(); on = this;
-        getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("play", "재생", NotificationManager.IMPORTANCE_LOW));
+        getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("play", Lang.t("재생"), NotificationManager.IMPORTANCE_LOW));
         session = new MediaSession(this, "asmr");
         session.setCallback(new MediaSession.Callback() {
             @Override public void onPlay() { play(); }
@@ -95,13 +95,14 @@ public class Playback extends Service {          // 결과 재생: 상태창 미
         if ("toggle".equals(a)) toggle(); else if ("back".equals(a)) skip(-10000); else if ("fwd".equals(a)) skip(10000); else if ("stop".equals(a)) stop();
     }
     @Override public int onStartCommand(Intent i, int flags, int id) {
+        Lang.load(this);
         on = this; post();          // 먼저 알림을 띄워야 함
         if (i != null) act(i.getAction());
         if (player == null) end();
         return START_NOT_STICKY;
     }
     Notification.Action button(int icon, String label, String action) {
-        return new Notification.Action.Builder(Icon.createWithResource(this, icon), label,
+        return new Notification.Action.Builder(Icon.createWithResource(this, icon), Lang.t(label),
             PendingIntent.getService(this, 0, new Intent(this, Playback.class).setAction(action), PendingIntent.FLAG_IMMUTABLE)).build();
     }
     void post() {
@@ -116,7 +117,7 @@ public class Playback extends Service {          // 결과 재생: 상태창 미
             .addCustomAction("stop", "닫기", android.R.drawable.ic_menu_close_clear_cancel)
             .setState(now ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, at, now ? 1f : 0f).build());
         Notification n = new Notification.Builder(this, "play").setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(title).setContentText("ASMR Binaural Editor").setVisibility(Notification.VISIBILITY_PUBLIC).setOnlyAlertOnce(true)
+            .setContentTitle(Lang.t(title)).setContentText(Lang.t("ASMR Binaural Editor")).setVisibility(Notification.VISIBILITY_PUBLIC).setOnlyAlertOnce(true)
             .setContentIntent(PendingIntent.getActivity(this, 4, new Intent(this, Main.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE))
             .addAction(button(android.R.drawable.ic_media_rew, "10초 뒤로", "back"))

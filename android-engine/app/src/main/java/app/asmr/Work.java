@@ -1,5 +1,6 @@
 package app.asmr;
 import android.app.*;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ContentValues;
 import android.media.AudioAttributes;
@@ -11,6 +12,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
 import com.chaquo.python.Python;
+import com.chaquo.python.PyObject;
 import java.io.*;
 
 public class Work extends Service {      // 화면을 끄거나 다른 앱으로 가도 처리가 이어지도록, 알림을 띄운 서비스에서 실행
@@ -53,6 +55,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     public class Step {
         public void step(final String s) { say("처리 중 " + s.replaceFirst(" ", "% ")); }
         public void check() { if (cancel) throw new RuntimeException("취소했습니다"); }
+        public boolean paused() { return paused && !cancel; }          // 기다리는 일은 파이썬이 함
         public void line(final String s) { Job job = current; if (job != null) job.add("  " + s.replaceAll("/data/(user/\\d+|data)/[\\w.]+/(cache|files)/", "")); }          // 앱 안의 긴 경로는 줄임
     }
 
@@ -67,9 +70,97 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         return 0;
     }
 
+    static volatile boolean paused;
+    static long pausedAt, idle;               // 멈춘 시각, 이번 작업에서 멈춰 있던 시간의 합
+    volatile boolean fetching;                // 모델 내려받는 중
+    PowerManager.WakeLock lock;               // 지금 작업의 CPU 깨우기. 멈춘 동안은 놓음
+    static final String[] TEMP = {"in", "work", "cut_in", "cut_L", "cut_R"};
+    static long clock() { return (paused ? pausedAt : SystemClock.elapsedRealtime()) - idle; }          // 멈춘 시간을 뺀 시계
+    static synchronized void hold(boolean on) {
+        if (on == paused) return;
+        if (on) pausedAt = SystemClock.elapsedRealtime(); else idle += SystemClock.elapsedRealtime() - pausedAt;
+        paused = on;
+    }
+    static synchronized void signal() {          // 돌고 있는 ffmpeg 를 지금 상태에 맞춰 세우거나(SIGSTOP 19) 움직임(SIGCONT 18)
+        Kill.children(android.os.Process.myPid(), p -> android.os.Process.sendSignal(p, paused ? 19 : 18));
+    }
+    static void waitIfPaused() { while (paused && !cancel) SystemClock.sleep(300); }          // 자바 작업 스레드 전용
+    void pause(boolean on) {
+        final Job job = current; if (job == null || cancel || job.bench() || on == paused) return;
+        hold(on); job.add(on ? "일시정지" : "계속"); version++;
+        if (lock != null && !fetching) { if (on) { if (lock.isHeld()) lock.release(); } else lock.acquire(6 * 60 * 60 * 1000L); }
+        new Thread(() -> {
+            do { signal(); SystemClock.sleep(300); } while (paused && current == job);          // 그 사이 새로 뜬 것도 세움
+        }).start();
+        notes().notify(1, note(status, true));
+    }
+
+    // ───── 꺼진 작업 이어서 하기: 끝나지 않은 대기열을 파일로 남김 ─────
+    static boolean owned, asked;
+    static java.lang.ref.WeakReference<Context> asking;          // 창을 띄운 화면
+    static File queueFile(Context c) { return new File(c.getFilesDir(), "queue.json"); }
+    static void persist(Context c) {          // 화면 스레드에서만
+        if (!owned) return;
+        try {
+            org.json.JSONArray all = new org.json.JSONArray();
+            for (Job j : jobs) {
+                if (j.state == 2 || j.bench()) continue;
+                org.json.JSONObject x = new org.json.JSONObject(); org.json.JSONArray u = new org.json.JSONArray();
+                android.os.Bundle b = j.in.getExtras();
+                if (b != null) for (String k : b.keySet()) x.put(k, b.get(k));
+                android.content.ClipData clip = j.in.getClipData();
+                if (clip != null) for (int i = 0; i < clip.getItemCount(); i++) u.put(clip.getItemAt(i).getUri().toString());
+                all.put(new org.json.JSONObject().put("x", x).put("u", u));
+            }
+            File f = queueFile(c), t = new File(f.getPath() + ".tmp");
+            if (all.length() == 0) { f.delete(); return; }
+            try (java.io.OutputStream out = new java.io.FileOutputStream(t)) { out.write(all.toString().getBytes("UTF-8")); }
+            t.renameTo(f);
+        } catch (Exception e) { android.util.Log.w("asmr", e); }
+    }
+    static void offer(Context c) {
+        if (asked || busy || !jobs.isEmpty() || !queueFile(c).exists() || asking != null && asking.get() == c) return;
+        asking = new java.lang.ref.WeakReference<>(c);
+        try {
+            final org.json.JSONArray all = new org.json.JSONArray(new String(java.nio.file.Files.readAllBytes(queueFile(c).toPath()), "UTF-8"));
+            new android.app.AlertDialog.Builder(c).setMessage(Lang.t("중단된 작업이 " + all.length() + "개 있습니다. 이어서 할까요?"))
+                .setCancelable(false)          // 닫기만 하면 다음 작업이 목록을 덮어써 버림
+                .setNegativeButton(Lang.t("버리기"), (d, w) -> { asked = true; queueFile(c).delete(); })
+                .setPositiveButton(Lang.t("이어서 하기"), (d, w) -> {
+                    asked = true;
+                    for (int n = 0; n < all.length(); n++) {
+                        org.json.JSONObject o = all.optJSONObject(n), x = o.optJSONObject("x"); org.json.JSONArray u = o.optJSONArray("u");
+                        Intent go = new Intent(c, Work.class).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        for (java.util.Iterator<String> k = x.keys(); k.hasNext(); ) {
+                            String key = k.next(); Object v = x.opt(key);
+                            if (v instanceof Boolean) go.putExtra(key, (boolean) (Boolean) v);
+                            else if (v instanceof Integer) go.putExtra(key, (int) (Integer) v);
+                            else if (v instanceof String) go.putExtra(key, (String) v);
+                        }
+                        if (u.length() > 0) {
+                            android.content.ClipData clip = android.content.ClipData.newRawUri("audio", Uri.parse(u.optString(0)));
+                            for (int i = 1; i < u.length(); i++) clip.addItem(new android.content.ClipData.Item(Uri.parse(u.optString(i))));
+                            go.setClipData(clip);
+                        }
+                        try { c.startForegroundService(go.putExtra("resumed", true)); }
+                        catch (SecurityException e) { go.setFlags(0); c.startForegroundService(go); }          // 권한이 끝난 음원이면 표시를 빼고 시작해 항목에 실패로 남김(안 그러면 앱이 꺼짐)
+                    }
+                }).show();
+        } catch (Exception e) { queueFile(c).delete(); }
+    }
+    String home() {          // 이 작업의 결과 폴더. 다시 켰을 때 같은 곳의 분석 결과를 씀
+        String d = current.in.getStringExtra("dir");
+        if (d == null) {
+            d = new File(getCacheDir(), "out/" + System.currentTimeMillis()).getPath();
+            current.in.putExtra("dir", d);
+            new android.os.Handler(getMainLooper()).post(() -> persist(this));
+        }
+        return d;
+    }
+
     static void cancelNow() {          // 돌고 있는 ffmpeg 까지 바로 끝냄. 작업이 멈출 때까지 새로 뜨는 것도 끝냄
         final Job job = current; if (job == null) return;
-        cancel = true; status = "취소하는 중…"; job.add("취소하는 중…");
+        cancel = true; hold(false); status = "취소하는 중…"; job.add("취소하는 중…");
         new Thread(() -> {
             while (cancel && current == job) {
                 Kill.children(android.os.Process.myPid(), android.os.Process::killProcess);
@@ -81,7 +172,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     void take(Uri u, File to) throws IOException {          // 음원 복사. 큰 파일도 중간에 취소됨
         try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(to)) {
             byte[] b = new byte[1 << 16];
-            for (int n; (n = in.read(b)) > 0; ) { if (cancel) throw new IOException("취소했습니다"); out.write(b, 0, n); }
+            for (int n; (n = in.read(b)) > 0; ) { waitIfPaused(); if (cancel) throw new IOException("취소했습니다"); out.write(b, 0, n); }
         }
     }
 
@@ -96,15 +187,17 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
 
     Notification note(String text, boolean running) {          // 진행 중: 파일 이름, 진행 막대, 취소 버튼
         Notification.Builder n = new Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("ASMR 편집").setContentText(text).setContentIntent(progressScreen())
+            .setContentTitle(Lang.t("ASMR 편집")).setContentText(Lang.t(text)).setContentIntent(progressScreen())
             .setOngoing(running).setAutoCancel(!running).setOnlyAlertOnce(true);
         Job job = current;
         if (running && job != null) {
             java.util.regex.Matcher m = java.util.regex.Pattern.compile("^처리 중 (\\d+)% (.*)").matcher(text);
             boolean known = m.find();
-            n.setContentTitle(job.title()).setContentText(known ? m.group(1) + "% · " + m.group(2) : text)
-                .setProgress(100, known ? Integer.parseInt(m.group(1)) : 0, !known);
-            if (!cancel) n.addAction(new Notification.Action.Builder((android.graphics.drawable.Icon) null, "취소",
+            n.setContentTitle(Lang.t(job.title())).setContentText(Lang.t(paused ? (known ? "일시정지 · " + m.group(1) + "%" : "일시정지") : known ? m.group(1) + "% · " + m.group(2) : text))
+                .setProgress(100, known ? Integer.parseInt(m.group(1)) : 0, !known && !paused);
+            if (!cancel && !job.bench()) n.addAction(new Notification.Action.Builder((android.graphics.drawable.Icon) null, Lang.t(paused ? "계속" : "일시정지"),
+                PendingIntent.getService(this, paused ? 3 : 2, new Intent(this, Work.class).setAction(paused ? "resume" : "pause"), PendingIntent.FLAG_IMMUTABLE)).build());
+            if (!cancel) n.addAction(new Notification.Action.Builder((android.graphics.drawable.Icon) null, Lang.t("취소"),
                 PendingIntent.getService(this, 1, new Intent(this, Work.class).setAction("cancel"), PendingIntent.FLAG_IMMUTABLE)).build());
         }
         return n.build();
@@ -122,9 +215,14 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        notes().createNotificationChannel(new NotificationChannel(CHANNEL, "처리 상태", NotificationManager.IMPORTANCE_LOW));
+        Lang.load(this);
+        notes().createNotificationChannel(new NotificationChannel(CHANNEL, Lang.t("처리 상태"), NotificationManager.IMPORTANCE_LOW));
         if (intent != null && "cancel".equals(intent.getAction())) {          // 알림의 취소 버튼
             if (current == null) stopSelf(); else { cancelNow(); notes().notify(1, note(status, true)); }
+            return START_NOT_STICKY;
+        }
+        if (intent != null && ("pause".equals(intent.getAction()) || "resume".equals(intent.getAction()))) {
+            if (current == null) stopSelf(); else pause("pause".equals(intent.getAction()));
             return START_NOT_STICKY;
         }
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, note(current != null ? status : "준비 중…", true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -136,14 +234,14 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
             for (Job x : jobs) x.old = true;
             result = null;
         }
-        jobs.add(new Job(intent)); version++;
+        jobs.add(new Job(intent)); version++; owned = true; persist(this);
         if (idle) next(true);
         return START_NOT_STICKY;
     }
 
     void next(boolean first) {
         Job found = null; for (Job x : jobs) if (x.state == 0) { found = x; break; }
-        current = found; busy = found != null; version++;
+        current = found; busy = found != null; version++; hold(false); idle = 0; persist(this);
         if (found == null) { stopForeground(true); stopSelf(); return; }
         found.state = 1; fresh = first; status = "준비 중…";
         found.start(); found.add("시작 · " + found.title());
@@ -156,9 +254,11 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         final boolean sample = intent.getBooleanExtra("sample", false);
         final int lefts = intent.getIntExtra("left", 0);
         cancel = false; warn = ""; cutNote = ""; outDir = null; results = null;
-        started = SystemClock.elapsedRealtime();
+        started = clock();
         final boolean bench = "bench".equals(intent.getAction());
-        final PowerManager.WakeLock lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "asmr:work");
+        lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "asmr:work");
+        lock.setReferenceCounted(false);
+        final PowerManager.WakeLock mine = lock;
         lock.acquire(6 * 60 * 60 * 1000L);          // 화면이 꺼져도 CPU는 계속 돌게 함
         new Thread() { public void run() {
             String done;
@@ -167,18 +267,21 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
                 if (cancel) done = "취소했습니다.";
                 else {          // 첫 문단은 원인, 나머지는 '자세히 보기'
                     String[] why = String.valueOf(e.getMessage()).replaceFirst("^[\\w.]*(RuntimeError|ValueError|PyException): ", "").split("\n\n", 2);
+                    if (String.valueOf(e.getMessage()).contains("Permission Denial") || e instanceof SecurityException)
+                        why = new String[]{"음원을 읽을 권한이 끝났습니다. '만들기'에서 다시 골라 주세요."};
                     done = "실패: " + warn + why[0] + keepError(e) + (why.length > 1 ? "\n\n" + why[1] : "");
                 }
                 if (outDir != null && job.in.getStringExtra("reuse") == null) Main.wipe(outDir);          // 만들다 만 분석 파일
             }
-            for (String d : new String[]{"in", "work", "cut_in", "cut_L", "cut_R"}) Main.wipe(new File(getCacheDir(), d));   // 큰 임시 파일은 바로 지움
+            for (String d : TEMP) Main.wipe(new File(getCacheDir(), d));   // 큰 임시 파일은 바로 지움
+            waitIfPaused();          // 멈춘 사이에 끝났으면 '계속'까지 다음 작업을 시작하지 않음
             final String end = done;
             new Handler(Looper.getMainLooper()).post(() -> {
-                boolean stopped = cancel, last = true, failed = end.startsWith("실패");
+                boolean stopped = cancel && end.startsWith("취소"), last = true, failed = end.startsWith("실패");
                 job.state = 2; job.message = end;
                 job.add(end.split("\n\n")[0]);
                 if (!bench && !stopped && !failed) { job.file = result; job.files = results; job.saved = getSharedPreferences("work", MODE_PRIVATE).getString("saved", ""); }
-                lock.release();
+                if (mine.isHeld()) mine.release();
                 for (Job x : jobs) if (x.state == 0) last = false;
                 next(false);
                 if (!stopped && last) {          // 앞 작업의 실패도 알림에 드러나게 묶음 전체를 셈
@@ -192,17 +295,35 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
     }
 
     String process(java.util.List<Uri> uris, String settings, boolean sample, int lefts) throws Exception {
-        boolean join = current.in.getBooleanExtra("join", false);
+        boolean join = current.in.getBooleanExtra("join", false), ask = current.in.getBooleanExtra("ask", false);
         notes().cancel(2);
         getSharedPreferences("work", MODE_PRIVATE).edit().clear().apply();
         String reuse = current.in.getStringExtra("reuse"), segs = current.in.getStringExtra("segs");
-        if (fresh && reuse == null) Main.wipe(getCacheDir());
+        boolean resumed = current.in.hasExtra("resumed");
+        if (fresh && reuse == null && !resumed && !current.in.hasExtra("learn")) Main.wipe(getCacheDir());
         where.clear();          // 같은 묶음의 앞 결과는 남김
-        File in = new File(getCacheDir(), "in"), o = reuse != null ? new File(reuse) : new File(getCacheDir(), "out/" + System.currentTimeMillis()), w = new File(getCacheDir(), "work");
+        for (String d : TEMP) Main.wipe(new File(getCacheDir(), d));          // 강제 종료 때 남은 복사본(있으면 '0_이름'으로 한 번 더 복사되고 잘린 파일이 섞임)
+        File in = new File(getCacheDir(), "in"), o = ask ? new File(getFilesDir(), "quiz") : reuse != null ? new File(reuse) : new File(home()), w = new File(getCacheDir(), "work");
         in.mkdirs(); o.mkdirs(); w.mkdirs();
         outDir = o;
-        long t = SystemClock.elapsedRealtime();
+        if (ask && !resumed) Main.wipe(o);
+        File[] left = resumed && reuse == null ? o.listFiles() : null;          // 만들다 만 결과는 지우고 분석 기록(_cache)만 남김
+        if (left != null) for (File f : left) if (!f.getName().equals("_cache")) { if (f.isDirectory()) Main.wipe(f); f.delete(); }          // 새 음원 문제는 캐시가 아닌 곳에 한 벌만
+        long t = clock();
+        if (current.in.hasExtra("learn")) return learn(current.in.getStringExtra("learn"), in, w);
         if (current.dictate()) return dictate(uris.get(0), in, o, w);
+        if (current.in.getBooleanExtra("cut", false)) {          // 14분 조각으로 나누기
+            File src = gather(uris, in, false);
+            String got = Python.getInstance().getModule("engine").callAttr("split", src.getPath(), o.getPath(), w.getPath(),
+                getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", new File(getFilesDir(), "models").getPath(), new Step()).toString();
+            if (cancel) throw new IOException("취소했습니다");
+            String[] paths = got.split("\t");
+            results = new File[paths.length];
+            for (int i = 0; i < paths.length; i++) results[i] = new File(paths[i]);
+            result = results[0];
+            getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", paths[0]).putString("parts", String.join("\n", paths)).apply();
+            return "음원 나누기 완료. " + export(results) + " " + paths.length + "개로 나눴습니다.";
+        }
         if (join) {
             StringBuilder list = new StringBuilder();
             for (int i = 0; i < uris.size(); i++) {
@@ -226,21 +347,30 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
             src = gather(uris.subList(0, lefts), new File(in, "L"), sample);
             right = gather(uris.subList(lefts, uris.size()), new File(in, "R"), sample);
         } else src = gather(uris, in, sample);
-        long copied = (SystemClock.elapsedRealtime() - t) / 1000;
+        long copied = (clock() - t) / 1000;
         double need = (seconds(src) + (right == null ? 0 : seconds(right))) / 3600.0 * 5e9;    // PC판 추정: 원본 1시간당 임시 파일 5GB
         long free = getCacheDir().getUsableSpace();
         if (free < need) warn = String.format("저장 공간이 모자랄 수 있습니다(남음 %.1fGB, 예상 %.1fGB).\n", free / 1e9, need / 1e9);
         if (!warn.isEmpty()) say(warn);
         File models = models();
         say("처리 시작…");
-        long t0 = SystemClock.elapsedRealtime();
+        long t0 = clock();
         boolean split = !sample && current.in.getBooleanExtra("split", false);
         String[] made = Python.getInstance().getModule("engine").callAttr("run", src.getPath(), o.getPath(), w.getPath(),
             getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", models.getPath(), new Step(), settings,
             getSharedPreferences("speed", MODE_PRIVATE).getInt("threads", 4), getSharedPreferences("speed", MODE_PRIVATE).getInt("tag_threads", 4), sample, right == null ? "" : right.getPath(), segs == null ? "" : segs,
-            split, new File(getFilesDir(), "learned").getPath()).toString().split("\n", 2);
+            split, new File(getFilesDir(), "learned").getPath(), ask).toString().split("\n", 2);
         if (cancel) throw new IOException("취소했습니다");
         src.delete(); Main.wipe(in);
+        if (ask) {
+            org.json.JSONArray list = new org.json.JSONArray();
+            for (Uri u : uris) list.put(u.toString());
+            String text = new org.json.JSONObject().put("settings", settings).put("segs", "").put("left", 0).put("split", false).put("labels", "")
+                .put("title", current.title()).put("uris", list).put("paths", new org.json.JSONObject(where)).toString();
+            try (OutputStream out = new FileOutputStream(new File(o, "review.json"))) { out.write(text.getBytes("UTF-8")); }
+            result = null; results = null;
+            return "학습 문제를 만들었습니다. '앱 관리 > 판정 학습'에서 풀 수 있습니다.";
+        }
         String[] paths = made[0].split("\t");
         results = new File[paths.length];
         for (int i = 0; i < paths.length; i++) results[i] = new File(paths[i]);
@@ -254,7 +384,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
             try (OutputStream out = new FileOutputStream(new File(o, "review.json"))) { out.write(text.getBytes("UTF-8")); }
         } catch (Exception e) {}
         getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", paths[0]).putString("parts", String.join("\n", paths)).apply();   // 앱이 꺼졌다 켜져도 저장 가능
-        long took = (SystemClock.elapsedRealtime() - t0) / 1000;
+        long took = (clock() - t0) / 1000;
         return warn + cutNote + "완료 (" + Main.span(took) + "). " + (sample ? "샘플입니다. '결과 듣기'로 확인한 뒤 마음에 들면 전체를 만드세요." : export(results) + (paths.length > 1 ? " " + paths.length + "개로 나눴습니다." : "")) + "\n\n"
             + "파일 복사 " + Main.span(copied) + "\n" + (made.length > 1 ? made[1] : "");
     }
@@ -263,6 +393,28 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         for (String d : new String[]{"_cache", "_preview"}) { File f = new File(o, d); Main.wipe(f); f.delete(); }
     }
 
+    String learn(String answers, File in, File w) throws Exception {          // 폰에서 판정 학습
+        PyObject py = Python.getInstance().getModule("phone_train");
+        String mine = new File(getFilesDir(), "mine").getPath(), ffmpeg = getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", models = models().getPath();
+        org.json.JSONArray all = new org.json.JSONArray(answers);
+        java.util.Map<String, File> copies = new java.util.HashMap<>();
+        for (int i = 0; i < all.length(); i++) {
+            org.json.JSONObject a = all.getJSONObject(i);
+            String uri = a.optString("uri"), key = a.getString("file") + "@" + a.getDouble("start");
+            waitIfPaused();
+            if (cancel) throw new IOException("취소했습니다");
+            if (uri.isEmpty() || py.callAttr("cached", mine, key).callAttr("exists").toBoolean()) continue;
+            say("고른 구간 분석 중… (" + (i + 1) + "/" + all.length() + ")");
+            try {
+                File f = copies.get(uri);
+                if (f == null) { Uri u = Uri.parse(uri); f = new File(in, "learn" + copies.size()); take(u, f); copies.put(uri, f); }
+                py.callAttr("extract", f.getPath(), key, a.getDouble("start"), mine, w.getPath(), ffmpeg, models);
+            } catch (Exception e) { if (cancel) throw e; say("구간을 읽지 못해 건너뜀: " + e.getMessage()); }
+        }
+        for (File f : copies.values()) f.delete();
+        int used = py.callAttr("train", answers, mine, new File(getFilesDir(), "learned").getPath(), new Step()).toInt();
+        return "판정 학습 완료. 답 " + used + "개를 반영했습니다.";
+    }
     File gather(java.util.List<Uri> list, File parent, boolean sample) throws Exception {
         java.util.List<Uri> uris = new java.util.ArrayList<>(list);
         java.util.Map<Uri, String> names = new java.util.HashMap<>();
@@ -337,7 +489,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         take(u, src);
         File models = models();
         say("처리 시작…");
-        long t0 = SystemClock.elapsedRealtime();
+        long t0 = clock();
         String[] got = Python.getInstance().getModule("engine").callAttr("dictate", src.getPath(), w.getPath(),
             getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", models.getPath(), new Step(),
             getSharedPreferences("speed", MODE_PRIVATE).getInt("threads", 4)).toString().split("\n", 2);
@@ -348,7 +500,7 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         result = txt; results = new File[]{txt, srt};
         getSharedPreferences("work", MODE_PRIVATE).edit().putString("result", txt.getPath()).apply();
         String where = export(results);
-        long took = (SystemClock.elapsedRealtime() - t0) / 1000;
+        long took = (clock() - t0) / 1000;
         return "받아쓰기 완료 (" + Main.span(took) + ", " + got[1] + "줄). " + where + (where.startsWith("자동 저장했") ? " (다운로드/ASMR Binaural Editor)" : "");
     }
 
@@ -401,13 +553,13 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
         boolean ring = mayRing && getSharedPreferences("ui", MODE_PRIVATE).getBoolean("alarm", true);
         if (!ring) { notes().notify(2, note(text, false)); return; }
         notes().deleteNotificationChannel("done");          // 예전 알람 소리 채널 제거
-        NotificationChannel c = new NotificationChannel("done2", "완료 알림", NotificationManager.IMPORTANCE_HIGH);
+        NotificationChannel c = new NotificationChannel("done2", Lang.t("완료 알림"), NotificationManager.IMPORTANCE_HIGH);
         c.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
             new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
         c.enableVibration(true);
         notes().createNotificationChannel(c);
         notes().notify(2, new Notification.Builder(this, "done2").setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("ASMR 편집").setContentText(text).setContentIntent(progressScreen()).setAutoCancel(true).build());
+            .setContentTitle(Lang.t("ASMR 편집")).setContentText(Lang.t(text)).setContentIntent(progressScreen()).setAutoCancel(true).build());
     }
 
     String bench() throws Exception {        // 이 폰에 맞는 동시 처리 수를 재서 기억해 둠
@@ -429,12 +581,14 @@ public class Work extends Service {      // 화면을 끄거나 다른 앱으로
             File tar = new File(root, "download.part");
             final long done = before; final long[] shown = {-1};
             try {
+                fetching = true; if (lock != null) lock.acquire(6 * 60 * 60 * 1000L);
                 try {
                     Models.fetch(Models.BASE + p.path, tar, p.size, p.sha, got -> {
                         long now = (done + got) * 100 / total;
                         if (now != shown[0]) { shown[0] = now; say("처리 중 " + now + "% 모델 내려받는 중… (처음 한 번)"); }
                     });
                 } catch (IOException e) { throw new IOException("모델을 받지 못했습니다. 인터넷 연결과 저장 공간을 확인하고 다시 시도하세요. (" + e.getMessage() + ")", e); }
+                finally { fetching = false; }
                 say("모델 푸는 중… (잠시 걸립니다)");
                 Python.getInstance().getModule("fetch").callAttr("unpack", tar.getPath(), root.getPath(), String.join("\n", p.files), new Step());
             } finally { tar.delete(); }

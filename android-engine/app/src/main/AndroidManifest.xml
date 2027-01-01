@@ -12,6 +12,9 @@
     <activity android:name=".Main" android:theme="@style/App.Main" android:exported="true" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
+    <activity android:name=".Share" android:theme="@android:style/Theme.NoDisplay" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.SEND"/><action android:name="android.intent.action.SEND_MULTIPLE"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="audio/*"/><data android:mimeType="video/*"/></intent-filter>
+    </activity>
     <activity android:name=".Options" android:exported="false" android:label="설정" android:windowSoftInputMode="stateHidden"/>
     <receiver android:name=".Installed" android:exported="false"/>
     <service android:name=".Work" android:exported="false" android:foregroundServiceType="dataSync"/>

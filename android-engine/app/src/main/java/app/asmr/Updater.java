@@ -41,9 +41,9 @@ class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설
                     if (!f.getString("name").endsWith(".apk")) continue;
                     a.runOnUiThread(() -> {
                         if (a.isFinishing() || a.isDestroyed()) return;
-                        new AlertDialog.Builder(a).setTitle("새 버전 " + tag)
-                            .setMessage("받을 크기 " + Main.size(f.optLong("size")) + " · 와이파이를 권장합니다.")
-                            .setNegativeButton("나중에", null).setPositiveButton("업데이트", (d, w) -> get(a, f)).show();
+                        new AlertDialog.Builder(a).setTitle(Lang.t("새 버전 " + tag))
+                            .setMessage(Lang.t("받을 크기 " + Main.size(f.optLong("size")) + " · 와이파이를 권장합니다."))
+                            .setNegativeButton(Lang.t("나중에"), null).setPositiveButton(Lang.t("업데이트"), (d, w) -> get(a, f)).show();
                     });
                     return;
                 }
@@ -56,8 +56,8 @@ class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설
         if (working) return;
         if (Work.busy) { a.toast("작업이 끝난 뒤에 업데이트하세요."); return; }
         working = true; stop = false;
-        AlertDialog box = new AlertDialog.Builder(a).setMessage("업데이트 받는 중… 0%").setCancelable(false)
-            .setNegativeButton("취소", (d, w) -> stop = true).show();
+        AlertDialog box = new AlertDialog.Builder(a).setMessage(Lang.t("업데이트 받는 중… 0%")).setCancelable(false)
+            .setNegativeButton(Lang.t("취소"), (d, w) -> stop = true).show();
         Context c = a.getApplicationContext();
         new Thread(() -> {
             PackageInstaller.Session s = null;
@@ -72,7 +72,7 @@ class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설
                         if (stop) throw new IOException("취소했습니다.");
                         out.write(buf, 0, n); sha.update(buf, 0, n); got += n;
                         long now = got * 100 / size;
-                        if (now != shown) { shown = now; a.runOnUiThread(() -> box.setMessage("업데이트 받는 중… " + now + "%")); }
+                        if (now != shown) { shown = now; a.runOnUiThread(() -> box.setMessage(Lang.t("업데이트 받는 중… " + now + "%"))); }
                     }
                     s.fsync(out);
                 }
@@ -101,12 +101,12 @@ class Updater {          // GitHub 릴리스의 APK 로 앱을 업데이트. 설
             if (Main.front) { c.startActivity(ask); return; }
             pending = ask;                                  // 뒤에서는 창을 띄울 수 없어 알림을 누르면 이어감
             NotificationManager m = c.getSystemService(NotificationManager.class);
-            m.createNotificationChannel(new NotificationChannel("update", "업데이트", NotificationManager.IMPORTANCE_HIGH));
+            m.createNotificationChannel(new NotificationChannel("update", Lang.t("업데이트"), NotificationManager.IMPORTANCE_HIGH));
             m.notify(3, new Notification.Builder(c, "update").setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("업데이트를 받았습니다").setContentText("눌러서 설치하세요.").setAutoCancel(true)
+                .setContentTitle(Lang.t("업데이트를 받았습니다")).setContentText(Lang.t("눌러서 설치하세요.")).setAutoCancel(true)
                 .setContentIntent(PendingIntent.getActivity(c, 3, new Intent(c, Main.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)).build());
         } else if (state != PackageInstaller.STATUS_SUCCESS && state != PackageInstaller.STATUS_FAILURE_ABORTED)
-            android.widget.Toast.makeText(c, "설치 실패: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE), android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(c, Lang.t("설치 실패: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)), android.widget.Toast.LENGTH_LONG).show();
     }
 }

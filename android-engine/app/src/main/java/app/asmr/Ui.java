@@ -160,9 +160,9 @@ final class Ui {          // 화면 꾸밈 부품: 배경 블롭, 누름·등장
             for (int i = 0; i < label.length; i++) {
                 final int n = i;
                 LinearLayout cell = new LinearLayout(c); cell.setOrientation(VERTICAL); cell.setGravity(Gravity.CENTER_HORIZONTAL);
-                cell.setPadding(0, dp(c, bottom ? 8 : 9), 0, dp(c, bottom ? 8 : 8)); cell.setContentDescription(label[i]);
+                cell.setPadding(0, dp(c, bottom ? 8 : 9), 0, dp(c, bottom ? 8 : 8)); cell.setContentDescription(Lang.t(label[i]));
                 icons[i] = icon(c, kind[i], Main.SUB, bottom ? 22 : 20); cell.addView(icons[i], new LayoutParams(dp(c, 48), dp(c, bottom ? 26 : 22)));
-                names[i] = new TextView(c); names[i].setText(label[i]); names[i].setTextSize(bottom ? 11 : 12); names[i].setGravity(Gravity.CENTER);
+                names[i] = new TextView(c); names[i].setText(Lang.t(label[i])); names[i].setTextSize(bottom ? 11 : 12); names[i].setGravity(Gravity.CENTER);
                 names[i].setPadding(0, dp(c, 3), 0, 0); names[i].setSingleLine(true); cell.addView(names[i], new LayoutParams(-1, -2));
                 cell.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); click.accept(n); });
                 press(cell); cells[i] = cell; addView(cell, new LayoutParams(0, -2, 1));
@@ -239,6 +239,7 @@ final class Ui {          // 화면 꾸밈 부품: 배경 블롭, 누름·등장
     static class Ring extends View {          // 진행률 고리. 값이 바뀌면 부드럽게 따라감
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float goal = -1, now = 0;
+        boolean paused;
         private SweepGradient sweep;
         Ring(Context c) { super(c); }
         @Override protected void onSizeChanged(int w, int h, int ow, int oh) { sweep = null; }
@@ -250,7 +251,7 @@ final class Ui {          // 화면 꾸밈 부품: 배경 블롭, 누름·등장
         @Override protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight(), stroke = dp(getContext(), 11), r = Math.min(w, h) / 2 - stroke, cx = w / 2, cy = h / 2;
             boolean move = ValueAnimator.areAnimatorsEnabled();
-            long ms = SystemClock.uptimeMillis();
+            long ms = paused ? 0 : SystemClock.uptimeMillis();
             if (goal >= 0) now = move ? now + (goal - now) * 0.18f : goal;
             if (sweep == null) sweep = new SweepGradient(cx, cy, new int[]{Main.ACCENT, PINK, BLUE, Main.ACCENT}, null);
             p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeWidth(stroke); p.setShader(null);
@@ -264,7 +265,7 @@ final class Ui {          // 화면 꾸밈 부품: 배경 블롭, 누름·등장
             p.setShader(null); p.setStyle(Paint.Style.FILL); p.setTextAlign(Paint.Align.CENTER);
             p.setColor(Main.TEXT); p.setTextSize(r * 0.52f); p.setFakeBoldText(true);
             c.drawText(goal < 0 ? "…" : Math.round(now) + "%", cx, cy + r * 0.18f, p); p.setFakeBoldText(false);
-            if (move) postInvalidateDelayed(40);
+            if (move && !paused) postInvalidateDelayed(40);
         }
     }
 

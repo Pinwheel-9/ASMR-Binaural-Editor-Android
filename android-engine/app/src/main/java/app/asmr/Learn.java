@@ -79,23 +79,31 @@ class Learn {          // 학습 문제: 6초를 듣고 답을 고름. 답은 �
         line = app.row(); box.addView(line);
         app.chip(line, "◀ 이전", false, 1, v -> move(d, -1));
         app.chip(line, "다음 ▶", false, 1, v -> move(d, 1));
+        if (a != null) app.chip(line, "답 지우기", false, 1, v -> forget(d, q));
         app.chip(line, "닫기", false, 1, v -> d.dismiss());
     }
     void button(LinearLayout to, String label, boolean main, View.OnClickListener on) { to.addView(app.make(label, main, on), -1, app.dp(52)); }
     void move(Dialog d, int by) {
         stop();
         if (n + by >= items.length()) { app.toast("마지막 문제입니다. 답은 '앱 관리'에서 내보내세요."); return; }
-        n = Math.max(0, n + by); draw(d);
+        n = Math.max(0, n + by); draw(d); listen(items.optJSONObject(n));
     }
     void answer(Dialog d, JSONObject q, String label, String side) {
         try {
             JSONObject all = answers(app), a = new JSONObject().put("file", q.getString("file")).put("start", q.getDouble("start")).put("label", label);
             if (!side.isEmpty()) a.put("ear", side);
+            a.put("uri", info.getJSONObject("paths").optString(q.optString("key")));
             all.put(id(q), a);
             try (OutputStream out = new FileOutputStream(store(app))) { out.write(all.toString().getBytes("UTF-8")); }
         } catch (Exception e) { app.toast("답을 저장하지 못했습니다: " + e.getMessage()); return; }
         if (side.isEmpty() && Arrays.asList(ASK_EAR).contains(label)) draw(d);
         else if (n < items.length() - 1) move(d, 1); else { draw(d); move(d, 1); }
+    }
+    void forget(Dialog d, JSONObject q) {
+        JSONObject all = answers(app); all.remove(id(q));
+        try (OutputStream out = new FileOutputStream(store(app))) { out.write(all.toString().getBytes("UTF-8")); }
+        catch (Exception e) { app.toast("답을 저장하지 못했습니다: " + e.getMessage()); }
+        draw(d);
     }
     void stop() { h.removeCallbacks(quiet); if (player != null) { player.release(); player = null; } Playback.give(app, held); held = null; }
     void listen(JSONObject q) {

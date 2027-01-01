@@ -8,6 +8,16 @@ def load(d, segs='', labels=''):
     for r in data['rows']: r.update(on=review.included(segs, r), k=review.label_of(labels, r))
     data['kinds'] = [dict(name=n, shown=review.shown(n), on=on) for n, on in review.CATEGORIES]
     return json.dumps(data, ensure_ascii=False)
+def wave(d, who, a, b, bins=600):          # [a,b]초의 좌우 파형(0~255). 자료가 없으면 ''
+    try:
+        name = json.loads((Path(d)/'_preview'/'waves.json').read_text('utf-8'))[who]
+        raw = (Path(d)/'_preview'/name).read_bytes()
+    except (OSError, ValueError, KeyError): return ''
+    cut = raw[int(a*20)*2:int(b*20)*2]
+    n = len(cut) // 2
+    if not n: return ''
+    step = max(1, -(-n // bins))
+    return ';'.join(','.join(str(max(cut[i*2+c:(i+step)*2:2])) for i in range(0, n, step)) for c in (0, 1))
 def apply(d, segs, labels, changes):     # changes: {행 번호: {"k": 판정, "on": 포함}} (바꾼 것만)
     rows, segs, labels = _read(d)['rows'], json.loads(segs or '{}'), json.loads(labels or '[]')
     for i, c in json.loads(changes).items():
@@ -48,6 +58,19 @@ def ranges(segs, off, on, duo, blow_on='', blow_off='', ears=''):          # 시
         segs['ear_segments'] = segs.get('ear_segments', []) + new
     return json.dumps(segs, ensure_ascii=False)
 
+
+def changed(d, segs, labels, changes):     # 검토에서 판정을 바꾼 행 → 학습 답(PC판 '검토 후 학습'). 4초 이상인 행만
+    data = json.loads(load(d, segs, labels)); out = []
+    for i, c in json.loads(changes).items():
+        r, k = data['rows'][int(i)], c.get('k')
+        if k not in review.NAMES[:11] or k == review.SKIP or r['b'] - r['a'] < 4: continue
+        mid = (r['a'] + r['b']) / 2
+        for path, start, dur in data['src'].get(r['who'], []):
+            if start <= mid < start + dur and dur >= 6:
+                key = path.split('/in/', 1)[-1]
+                out.append(dict(key=key, file=key.rsplit('/', 1)[-1], start=round(min(max(mid - 3 - start, 0), dur - 6), 1), label=k))
+                break
+    return json.dumps(out, ensure_ascii=False)
 
 def questions(d, segs='', labels=''):      # 학습 문제: 내가 바꾼 행, 애매한 행(최대 30), 확실한 행 조금(PC판 학습 창과 같은 생각)
     import random
