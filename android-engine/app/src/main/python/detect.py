@@ -94,13 +94,20 @@ def workers(P):                   # 동시에 처리할 구간 수
 
 TEMP_DIR = None                  # build.py 가 임시 저장 위치를 고르면 정함
 
-def decode(files, tmp):
-    raw = Path(tmp) / 'a.f32'
-    with open(raw, 'wb') as out:
-        for f in files:
-            subprocess.run(['ffmpeg', '-v', 'error', '-i', str(f), '-vn', '-f', 'f32le',
-                            '-ac', '2', '-ar', str(SR), '-'], stdout=out, check=True, creationflags=NOWIN)
-    return np.fromfile(raw, np.float32).reshape(-1, 2)   # 메모리에 올림(1시간당 약 460MB)
+def decode(files, tmp=None):      # 임시 파일 없이 ffmpeg 출력을 바로 램에 받음(1시간당 약 460MB)
+    parts = []
+    for f in files:
+        cmd = ['ffmpeg', '-v', 'error', '-i', str(f), '-vn', '-f', 'f32le', '-ac', '2', '-ar', str(SR), '-']
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, creationflags=NOWIN) as p:
+            parts += iter(lambda: p.stdout.read(1 << 22), b'')
+        if p.returncode: raise subprocess.CalledProcessError(p.returncode, cmd)
+    a = np.empty(sum(map(len, parts))//4, np.float32)
+    view, at = memoryview(a).cast('B'), 0
+    parts.reverse()
+    while parts:                  # 옮긴 조각은 바로 버려 램을 두 배로 쓰지 않게
+        b = parts.pop()[:len(view) - at]
+        view[at:at + len(b)] = b; at += len(b)
+    return a.reshape(-1, 2)
 
 def db(a, step=1 << 20):
     if len(a) <= step:

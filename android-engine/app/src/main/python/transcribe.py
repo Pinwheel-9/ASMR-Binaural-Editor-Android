@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import detect
 import i18n
+import limits
+import space
 
 SR, HERE = detect.SR, detect.HERE
 MODELS = HERE / 'models'
@@ -171,8 +173,22 @@ def save(path, lines):
     return base
 
 
+def temp_dir():                # 설정 > 램·저장 공간에서 고른 위치. 안 골랐거나 못 쓰면 None(시스템 임시 폴더)
+    chosen = space.load(HERE)['temp']
+    if not chosen:
+        return None
+    root = os.path.join(chosen, 'ASMR_temp')
+    try:
+        os.makedirs(root, exist_ok=True)
+        with tempfile.TemporaryFile(dir=root):
+            pass
+    except OSError:
+        return None
+    return root
+
+
 def transcribe(path, P, rec, tagger, pool):
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=temp_dir(), prefix='_work_transcribe_') as tmp:   # 중단돼 남으면 '저장 공간 정리'에서 지움
         x = decode(path, tmp)
         print('  말이 있는 곳을 찾는 중...', flush=True)
         chunks = [c for a, b in speech_spans(x, P, tagger, pool) for c in split_speech(x, a, b)]
@@ -216,6 +232,7 @@ def main():
     sys.stdout.reconfigure(errors='replace')
     if not os.environ.get("ASMR_GUI"): i18n.english_console()
     i18n.load()                    # 결과 파일과 파일 고르는 창에 쓸 화면 언어
+    limits.apply()
     files = [Path(f) for f in (sys.argv[1:] or pick_files())]
     if not files:
         return print('고른 파일이 없습니다.')

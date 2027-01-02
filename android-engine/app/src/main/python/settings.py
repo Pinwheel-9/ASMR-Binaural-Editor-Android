@@ -42,7 +42,7 @@ def _convert(key, label, text):
     except (TypeError, ValueError):
         raise ValueError(f"'{label}' 칸에는 숫자를 넣어 주세요.")
     if key == "ceiling": return 10 ** (min(v, 0) / 20)
-    if v < 0 and (key == "seam_match_db" or not (key.endswith("_db") or key == "xfade_s")):
+    if v < 0 and (key == "seam_match_db" or not (key.endswith("_db") or key in ("xfade_s", "flow_pause_s"))):
         raise ValueError(f"'{label}' 값은 0 이상이어야 합니다.")
     if key in ("asr_window_s", "asr_step_s", "scene_s") and v <= 0:
         raise ValueError(f"'{label}' 값은 0보다 커야 합니다.")

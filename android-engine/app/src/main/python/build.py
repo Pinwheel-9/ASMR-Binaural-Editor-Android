@@ -1,9 +1,9 @@
 """detect → 말/중앙 제거 → 좌우 겹치기 → 인코딩. gui.py 가 호출한다."""
-import argparse, csv, gc, hashlib, json, os, random, re, shutil, struct, subprocess, sys, tempfile, time, wave, zlib
+import argparse, contextlib, csv, gc, hashlib, json, os, random, re, shutil, struct, subprocess, sys, tempfile, time, uuid, wave, weakref, zlib
 from pathlib import Path
 import numpy as np
 import i18n, migrate
-import detect, learned, ear, ear_ranges, music, review
+import detect, learned, ear, ear_ranges, music, review, limits, space
 
 HERE = Path(__file__).resolve().parent
 SR = 48000
@@ -20,7 +20,8 @@ D = dict(head_drop_s=0.6, hysteresis_db=6, xfade_s=3.0, blow_on=True, blow_left_
          ear_rest_s=0, scene_fade_s=5, min_scene_s=0, min_scene_jitter_s=0, rest_jitter_s=0, music_edge_min=0, keep_quiet=False, keep_quiet_db=12, keep_quiet_max_s=60,
          swap_count=0, swap_fade_s=5, lick_alternate=False, fill_short=False, fill_xfade_s=2,
          brain_on=False, brain_move_s=5, brain_hold_s=10, brain_jitter_s=0, brain_center_s=0, brain_width=100, brain_count=0,
-         keep_flow=False, flow_gap_s=5, flow_pause_s=1.0)
+         keep_flow=False, flow_gap_s=5, flow_pause_s=1.0,
+         flow_talk_pause=False, flow_talk_finish=False, flow_bridge_s=0)
 
 _last = [None]
 def progress(pct, msg):           # gui.py 가 '@@' 줄을 읽어 진행 막대를 움직임
@@ -42,14 +43,41 @@ def check_ranges(P):              # 'm:ss-m:ss' 칸: 형식이 틀렸거나 끝�
             except ValueError:
                 a, b = 1, 0
             if a > b: sys.exit(f'지울 구간 형식을 확인해 주세요: {s}')
-# 긴 음성 배열은 메모리 대신 임시 파일에 둠(np.memmap). 값과 계산은 같고, 메모리가 모자라면 OS 가 파일로 내려 둘 수 있음
+# 긴 음성 배열은 램에 여유가 있으면 램에, 없으면 임시 파일(np.memmap)에 둠. 값과 계산은 같음.
+# 게임 등이 쓸 램은 남겨 두고, 램에 두는 만큼 디스크에 쓰는 양이 줄어듦
 SPILL_DIR = None                  # main 이 out/_cache 로 정함. None 이면 지금까지처럼 메모리에
+TEMP_ROOT = None                  # 임시 파일 위치(고른 곳, 없으면 저장할 폴더의 _cache). 설정이 '램'이어도 씀
 SPILL_MIN = 2 << 20               # 이보다 작은 배열은 메모리에
+RAM_USE = 0.3                     # 여유가 있을 때 배열에 쓰는 램 한도(전체 램의 비율)
+RAM_KEEP = (3 << 30, 0.25)        # 남겨 둘 램: 3GiB 와 전체의 25% 중 큰 쪽
+_held = [0]                       # 지금 램에 둔 큰 배열의 바이트
+MIX = False                       # 설정이 '자동'일 때만 램과 파일을 섞어 씀
+
+def spare(n):                     # n 바이트를 파일 대신 램에 둬도 되는지
+    total, free = space.ram()
+    return MIX and bool(total) and _held[0] + n <= total*RAM_USE and free - n >= max(RAM_KEEP[0], total*RAM_KEEP[1])
+
+def held(a):                      # 배열이 없어질 때까지 한도에서 뺌
+    n = a.nbytes; _held[0] += n
+    weakref.finalize(a, lambda: _held.__setitem__(0, _held[0] - n))
+    return a
+
+def short_lived(path, flags):     # 윈도우: 곧 지울 파일은 램이 되면 디스크에 쓰지 않게 알림
+    return os.open(path, flags | getattr(os, 'O_SHORT_LIVED', 0), 0o600)
+
+def spill_file():                 # 닫으면 지워지는 임시 파일
+    if os.name != 'nt': return tempfile.TemporaryFile(dir=SPILL_DIR, prefix='_spill_')
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_BINARY | os.O_TEMPORARY
+    return os.fdopen(short_lived(os.path.join(SPILL_DIR, f'_spill_{uuid.uuid4().hex}'), flags), 'r+b')
 
 def big(shape):                   # np.zeros(shape, np.float32)
-    if SPILL_DIR and int(np.prod(shape))*4 >= SPILL_MIN:
+    n = int(np.prod(shape))*4
+    if SPILL_DIR and n >= SPILL_MIN:
+        if spare(n):
+            try: return held(np.zeros(shape, np.float32))
+            except MemoryError: pass
         try:
-            with tempfile.TemporaryFile(dir=SPILL_DIR, prefix='_spill_') as f:     # 다 쓰거나 프로그램이 끝나면 저절로 지워짐
+            with spill_file() as f:     # 다 쓰거나 프로그램이 끝나면 저절로 지워짐
                 return np.asarray(np.memmap(f, np.float32, 'w+', shape=shape))
         except OSError:
             pass                  # 파일을 못 만들면(디스크 부족 등) 메모리를 씀
@@ -214,6 +242,8 @@ def quiet_edges(x, parts_, ears, hard, P, keep=(), dropped=None):
     if dropped is not None: dropped += lost
     return out, new
 
+FLOW_FADE_OUT, FLOW_FADE_IN = 3.0, 1.5   # 초: 원본 템포에서 잘린 자리 앞·뒤의 페이드
+
 def join(parts, P, trim=True, seams=None, places=None, smooth=False, xfades=None):
     # xfade_s > 0: 등전력 크로스페이드, 0: 맞붙임, < 0: 그만큼 사이를 띄움. seams=이음새 위치, places=각 조각 0번 샘플의 결과 위치
     n = int(P['xfade_s'] * SR)
@@ -231,11 +261,13 @@ def join(parts, P, trim=True, seams=None, places=None, smooth=False, xfades=None
         k = min(n_, pos, len(p)//2, last//2) if n_ > 0 else n_ if trim and pos else 0
         p = big_copy(p)
         q = quiet_len(p, P) if smooth and P.get('quiet_edges') else None
-        if q and k > 0 and not loop: k = min(k, max(SR//5, min(hush, q[0])))
+        if q and k > 0 and not loop and not P.get('flow_cross'): k = min(k, max(SR//5, min(hush, q[0])))
         f = min(int(P.get('seam_fade_s', 1.0)*SR), last//2, len(p)//2) if k <= 0 and trim and pos else 0
         z = k if k > 0 else f
         ft, fh = (min(f, max(SR//5, hush)), min(f, max(SR//5, q[0]))) if q else (f, f)
         if q: hush = q[1]
+        if k < 0:                    # 사이를 띄우는 자리는 소리 도중이어도 갑자기 끝난 것처럼 들리지 않게 길게 서서히
+            ft, fh = (min(int(v*SR), last//2, len(p)//2) for v in (FLOW_FADE_OUT, FLOW_FADE_IN))
         if smooth and pos and P.get('seam_match_db', 0):     # 겹치든 안 겹치든 보정
             m = min(int(P['seam_match_s']*SR), last//2 - z, len(p)//2 - z)
             if m > 0: match_edges(out[pos-z-m:pos], p[:z+m], z, P['seam_match_db'])
@@ -551,10 +583,109 @@ def regions(v, lo, hi, gap=3, least=8, quiet=False):   # 1초별 빠르기에서
         else: runs.append([i, i + 1])
     return [(s, e) for s, e in runs if e - s >= min(least, len(v)) and (not quiet or hit[s:e].sum() >= min(4, len(v)))]
 
+FLOW_PAUSE, FLOW_BOUT, FLOW_SKIP, FLOW_BRIDGE, FLOW_RUN, FLOW_CHUNK = 2.5, 10, 8, 20, 15, 8
+# 초: 핥기를 멈춘 것으로 보는 틈, 덩어리 최소, 지운 소리·좌우 전환을 건너도 같은 핥기로 보는 틈, 사이에 끼면 살리는 길이, 남는 최소 길이, 지운 곳 사이에 낀 토막의 최소 길이
+
+def bouts(p):                    # 원본 템포: CV 가 핥기를 멈춘 곳(FLOW_PAUSE 초 넘게 핥는 소리가 없음)에서만 나눈 (시작, 끝, 첫 핥기, 마지막 핥기) 샘플
+    a = p['audio']
+    x = a.mean(1) if p['side'] == 'B' else a[:, 'LR'.index(p['side'])]
+    hit, _ = strokes(np.asarray(x, np.float32))
+    cuts = [0]
+    for s, e in zip(hit[:-1], hit[1:]):
+        if e - s <= FLOW_PAUSE: continue
+        c = quiet(a, int((s + 0.5)*SR), int((e - 0.3)*SR))
+        if c - cuts[-1] >= FLOW_BOUT*SR and len(a) - c >= FLOW_BOUT*SR: cuts.append(c)
+    out = []
+    for s, e in zip(cuts, cuts[1:] + [len(a)]):
+        h = hit[(hit*SR >= s) & (hit*SR < e)]
+        out.append((s, e, int(h[0]*SR) if len(h) else None, int(h[-1]*SR) if len(h) else None))
+    return out
+
+def flow_pick(pieces, P, lo, hi):    # 원본 템포의 빠르기·방식 고르기: 핥기를 멈추기 전까지를 통째로 고름(핥는 도중에는 자르지 않음)
+    use = shaped(P); hi = hi or 99.0
+    items = []                       # 덩어리: 조각, 시작, 끝, 1초별 값
+    for side in 'LRB':
+        g = [p for p in pieces if p['side'] == side]
+        if not g: continue
+        ms = [measures(p) if use else {'tempo': tempo(p)} for p in g]
+        pool = {k: np.sort(v[~np.isnan(v)]) for k in use for v in [np.concatenate([m[k] for m in ms])]}
+        for p, m in zip(g, ms):
+            rank = {k: np.where(np.isnan(m[k]), np.nan, np.searchsorted(pool[k], m[k])*100/max(1, len(pool[k]) - 1)) for k in use}
+            for s, e, first, last in bouts(p):
+                i = slice(s//SR, max(s//SR + 1, int(np.ceil(e/SR))))
+                live = ~np.isnan(m['tempo'][i])
+                items.append(dict(p=p, s=s, e=e, first=first, last=last, on=False,
+                                  v=dict({'tempo': m['tempo'][i][live]}, **{'rank_' + k: rank[k][i][live] for k in use})))
+    at = lambda it, k: it['p'].get('base', 0) + it[k]
+    items.sort(key=lambda it: (str(id(it['p']['uid'])), at(it, 's')))
+    chains, heard = [], None         # 핥기 한 번: 짧게 지운 소리나 좌우 전환으로 나뉜 것은 한 묶음
+    for it in items:
+        q = chains[-1][-1] if chains else None
+        if (q and q['p'] is not it['p'] and q['p']['uid'] == it['p']['uid'] and heard is not None
+                and (at(it, 'first') if it['first'] is not None else at(it, 's')) - heard <= FLOW_SKIP*SR):
+            chains[-1].append(it)
+        else:
+            chains.append([it]); heard = None
+        if it['last'] is not None: heard = at(it, 'last')
+    stats = []
+    for c in chains:
+        v = {k: np.concatenate([it['v'][k] for it in c]) for k in c[0]['v']}
+        stats.append(None if len(v['tempo']) < 4 else {k: np.median(x) for k, x in v.items()})
+    size = lambda v: sum(it['e'] - it['s'] for it in v)
+    wanted = lambda c: any(it['p'].get('wanted') for it in c)
+    total = sum(len(p['audio']) for p in pieces)
+    need = total*min(100, P['pick_min'])/100 if use else min(120*SR, 0.15*total)
+    a, b, wide = lo, hi, 0
+    while True:                      # 조건에 맞는 핥기가 너무 적으면 조금씩 넓힘
+        on = [wanted(c) or (v is not None and a <= v['tempo'] <= b
+              and all(P[k+'_lo'] - wide <= v['rank_' + k] <= P[k+'_hi'] + wide for k in use)) for c, v in zip(chains, stats)]
+        if sum(size(c) for c, y in zip(chains, on) if y) >= need or (a <= 0 and b >= 99 and (not use or wide >= 100)): break
+        a, b = max(0, a - 0.25), min(99, b + 0.25) if b < 20 else 99
+        wide += 5
+    if use and wide: print(f"주의: 양쪽 귀에는 원하는 방식인 곳이 적어 순위 범위를 {wide:g}씩 넓힘")
+    if (a, b) != (lo, hi) and (lo > 0 or hi < 99):
+        print("주의: 양쪽 귀에는 원하는 빠르기인 곳이 적어 범위를 넓힘: "
+              + (f"초당 {b:g}번 이하" if lo <= 0 else f"초당 {a:g}번 이상" if hi >= 99 else f"초당 {a:g}~{b:g}번"))
+    near = lambda x, y: x[-1]['p']['uid'] == y[0]['p']['uid'] and at(y[0], 's') - at(x[-1], 'e') <= FLOW_SKIP*SR
+    picked = [n for n, y in enumerate(on) if y]
+    for i, j in zip(picked, picked[1:]):         # 고른 곳 사이의 짧은 핥기는 살려서 끊지 않음
+        if sum(size(c) for c in chains[i+1:j]) <= FLOW_BRIDGE*SR and all(near(chains[n], chains[n+1]) for n in range(i, j)):
+            on[i+1:j] = [True]*(j - i - 1)
+    runs = []                        # 원본에서 이어지는 고른 핥기
+    for n, c in enumerate(chains):
+        if not on[n]: continue
+        if runs and n and on[n-1] and near(chains[n-1], c): runs[-1] += c
+        else: runs.append(list(c))
+    out = []
+    for run in runs:
+        if size(run) < FLOW_RUN*SR and not wanted(run): continue
+        merged = []
+        for it in run:
+            if merged and merged[-1][0] is it['p']: merged[-1][2] = it['e']
+            else: merged.append([it['p'], it['s'], it['e']])
+        bits = []                    # 지운 곳 사이에 낀 아주 짧은 토막은 빼서, 틈이 잇달아 생기지 않게
+        for p, i, j in merged:
+            i_ = p.get('base', 0) + i
+            if bits and bits[-1][-1][0]['uid'] == p['uid'] and bits[-1][-1][0].get('base', 0) + bits[-1][-1][2] == i_: bits[-1].append((p, i, j))
+            else: bits.append([(p, i, j)])
+        for p, i, j in (v for bit in bits if wanted(run) or sum(e - s for _, s, e in bit) >= FLOW_CHUNK*SR for v in bit):
+            q = dict(p, audio=p['audio'][i:j], t=origin(p, i), base=p.get('base', 0) + i, long=p.get('long') and i == 0 and j == len(p['audio']))
+            q['cuts'] = [(x, y) for x, y in p.get('cuts', ()) if origin(p, i) <= x < origin(p, j)]
+            out.append(q)
+    for side, name in (('L', '왼쪽'), ('R', '오른쪽'), ('B', '양쪽')):
+        total = sum(len(p['audio']) for p in pieces if p['side'] == side)
+        if not total: continue
+        v = np.concatenate([tempo(p) for p in pieces if p['side'] == side]); v = v[~np.isnan(v)]
+        med = np.median(v) if len(v) else 0
+        kept = sum(len(p['audio']) for p in out if p['side'] == side)
+        print(f"{name} 귀: {mmss(total/SR)} 중 {mmss(kept/SR)} 남김 (이 녹음의 보통 빠르기 초당 {med:.1f}번)")
+    return sorted(out, key=lambda p: (p['side'], p['t']))
+
 def pick_regions(pieces, P):     # 빠르기(rate_min~max)와 핥는 방식 순위가 맞는 곳을 장면 안에서 구간으로 남김. 속도는 바꾸지 않음
     lo, hi = float(P['rate_min']), float(P['rate_max'])
     use = shaped(P)
     if lo <= 0 and hi <= 0 and not use: return list(pieces)
+    if P.get('keep_flow'): return flow_pick(pieces, P, lo, hi)
     hi = hi or 99.0
     out = []
     for side, name in (('L', '왼쪽'), ('R', '오른쪽'), ('B', '양쪽')):
@@ -698,6 +829,169 @@ def snap_out(x, spans, reach=1.5):     # 지울 구간을 바깥으로 넓혀, �
         b = valley(x, e + 0.1, e + 0.1 + reach, e + 0.1) - 0.1 if e < dur - 0.2 else e
         out.append((min(a_, s), max(b, e)))
     return union(out)
+
+FLOW_TALK_PAD, FLOW_SNAP_TALK = (0.3, 0.7), 0.6        # 초: 원본 템포에서 말 앞·뒤 여유, 말 경계를 넓히는 한도
+FLOW_QUIET_DB, FLOW_QUIET_MIN, FLOW_QUIET_JOIN = 14, 0.3, 0.6   # 핥기가 쉬는 곳: 평소보다 이만큼 작은 곳, 최소 길이, 이보다 짧은 소리는 무시
+FLOW_BACK, FLOW_EXTEND, FLOW_TAIL = 15, 10, 0.5       # 초: 말 앞에서 쉬는 곳을 찾는 범위, 말이 섞여도 늘리는 한도, 쉬기 시작한 뒤 남기는 길이
+FLOW_ASIDE = 6                   # 초: 이보다 짧은 말이고 바로 다시 핥으면 '말이 섞여도 남기기'에서 통째로 둠
+FLOW_BLOW_MAX, FLOW_BLOW_THR = 1.5, 0.1               # 이보다 짧은 중앙 소리가 바람 판정에 걸리면 남김
+
+def lick_pauses(v, ref=None):    # 한쪽 귀 v 에서 핥기가 쉬는 구간 [(시작초, 끝초)]
+    H = SR//50; n = len(v)//H
+    if n < 5: return []
+    db = 10*np.log10((np.asarray(v[:n*H], np.float64)**2).reshape(n, H).mean(1) + 1e-14)
+    if ref is None: ref = np.percentile(db, 80)
+    out = []
+    for i, j in detect.runs(db < ref - FLOW_QUIET_DB):
+        s, e = int(i)*H/SR, int(j)*H/SR
+        if out and s - out[-1][1] < FLOW_QUIET_JOIN: out[-1][1] = e
+        else: out.append([s, e])
+    return [(s, e) for s, e in out if e - s >= FLOW_QUIET_MIN]
+
+def flow_talk(x, rm, speech, hard, P, kept):   # 말 앞의 자르는 위치를 옮김. '끝날 때까지'로 남길 말은 kept 에 적고 고르기가 끝난 뒤 채움
+    finish, pause = P.get('flow_talk_finish'), P.get('flow_talk_pause')
+    if not (finish or pause): return rm
+    dur, moved = len(x)/SR, 0
+    rm = union(rm)
+    for a, b in union(speech):
+        hit = next(((s, e) for s, e in rm if s <= a + 0.05 < e), None)
+        if not hit or hit[0] <= 0 or a - hit[0] > 5: continue      # 말보다 훨씬 앞에서 이미 잘린 곳은 그대로
+        L = hit[0]
+        before = max([0.0] + [e for s, e in rm if e < L])          # 앞의 지운 곳
+        lo = max(before, L - FLOW_BACK)
+        if L - lo < 1: continue
+        seg = x[int(lo*SR):int(min(dur, a + FLOW_EXTEND + 1)*SR)]
+        head = np.asarray(seg[:int((L - lo)*SR)], np.float64)
+        c = int((head**2).sum(0).argmax())                         # 핥고 있던 귀
+        db = 10*np.log10((head[:len(head)//960*960, c]**2).reshape(-1, 960).mean(1) + 1e-14)
+        found = [(lo + s, lo + e) for s, e in lick_pauses(seg[:, c], np.percentile(db, 80))]
+        if finish and b - a <= FLOW_ASIDE and hit[1] - L <= FLOW_ASIDE + 4:     # 핥다가 한마디 하고 바로 다시 핥는 곳
+            after = x[int(hit[1]*SR):int(min(dur, hit[1] + 6)*SR), c]
+            if len(after) > 3*SR and len(strokes(np.asarray(after, np.float32))[0]) >= len(after)/SR:
+                kept += [(s, e, False) for s, e in subtract([hit], hard)]; continue      # 앞뒤가 모두 고른 핥기일 때만 채움
+        if finish:      # 핥기가 끝날 때까지(말이 섞여도)
+            ends = [s for s, e in found if e > L + 0.1 and s < a + FLOW_EXTEND]
+            new = max(L, ends[0] + FLOW_TAIL) if ends else min(a + FLOW_EXTEND, b)
+        else:           # 말하기 전에 핥기가 마지막으로 쉬는 곳
+            ends = [s for s, e in found if s < a - 0.2 and s > before + FLOW_CHUNK]
+            new = min(L, ends[-1] + FLOW_TAIL) if ends else L
+        if new < L - 0.05: rm = union(rm + [(new, a)]); moved += 1
+        elif new > L + 0.05: kept += [(s, e, True) for s, e in subtract([(L, new)], hard)]       # 앞 핥기 끝에 붙임
+    if moved: print(f"말 앞에서 자르는 위치를 옮김: {moved}곳")
+    kept[:] = [(s, e, ext, min([dur] + [u for u, _ in rm if u >= e - 0.05 and u > s + 0.5])) for s, e, ext in kept]     # 마지막 값: 다음 지운 곳(넘어가지 않음)
+    return rm
+
+def flow_refill(pieces):    # '말이 섞여도 남기기': 말 때문에 끝난 핥기를 말 뒤까지 이어 핥기가 쉴 때까지 남김. 고르기는 바꾸지 않고 덧붙이기만 함
+    todo = sorted(pieces, key=lambda p: (id(p.get('talk', (None,))[0]), p['side'], p['t']))
+    out, filled, i = [], 0, 0
+    while i < len(todo):
+        q = todo[i]; i += 1
+        x, kept = q.get('talk') or (None, ())
+        used = set()
+        while x is not None:
+            end = origin(q, len(q['audio']))
+            k = next((k for k in kept if k not in used and abs(k[0] - end) <= 1.5 and k[1] > end), None)
+            if k is None: break
+            used.add(k)
+            s, e, ext, limit = k
+            p = todo[i] if i < len(todo) else None
+            if p is not None and not (p.get('talk', (None,))[0] is x and p['side'] == q['side'] and p['t'] > end): p = None
+            if ext: stop = e
+            else:                       # 말이 끝난 뒤 핥기가 처음 쉬는 곳까지
+                c = 'LR'.index(q['side']) if q['side'] != 'B' else 0
+                tail = np.asarray(q['audio'][-10*SR:, c], np.float64)
+                ref = np.percentile(10*np.log10((tail[:len(tail)//960*960].reshape(-1, 960)**2).mean(1) + 1e-14), 80)
+                seg = x[int(e*SR):int(min(limit, e + FLOW_EXTEND)*SR), c]
+                rest_ = [a for a, _ in lick_pauses(seg, ref) if a > 0.5]
+                stop = e + (rest_[0] + FLOW_TAIL if rest_ else len(seg)/SR)
+            join_ = p is not None and p['t'] - stop <= 1.5 and p['t'] <= limit + 1.5
+            if join_: stop = p['t']
+            a, b = int(end*SR), int(stop*SR)
+            if b <= a: break
+            add = [q['audio'], np.array(x[a:b], np.float32)] + ([p['audio']] if join_ else [])
+            q = dict(q, audio=big_cat(add), cuts=list(q.get('cuts', ())) + (list(p.get('cuts', ())) if join_ else []), long=False)
+            filled += 1
+            if join_: i += 1
+            else: break
+        out.append(q)
+    if filled: print(f"핥는 중에 섞인 말은 그대로 둠: {filled}곳")
+    return sorted(out, key=lambda p: (p['side'], p['t']))
+
+def lick_sound(v):               # 이어 붙일 조각을 고를 때 견주는 것: (크기 dB, 초당 핥는 횟수, 높은 소리 dB)
+    hit, _ = strokes(np.asarray(v, np.float32))
+    S = np.abs(np.fft.rfft(np.asarray(v, np.float64)))**2; f = np.fft.rfftfreq(len(v), 1/SR)
+    return (10*np.log10((np.asarray(v, np.float64)**2).mean() + 1e-14), len(hit)*SR/len(v),
+            10*np.log10(S[f >= 4000].sum()/(S.sum() + 1e-20) + 1e-12))
+
+def flow_bridge(pieces, pool, P):   # 핥는 도중에 끊기는 끝에, 지금 소리 나는 방향과 같은 핥기 중 '자연스럽게 쉬는 데까지'를 이어 붙임
+    need = float(P['flow_bridge_s'])
+    if need <= 0: return pieces
+    def blocks(v):                 # 0.1초마다 왼쪽·오른쪽 에너지
+        H = SR//10; n = len(v)//H
+        return (np.asarray(v[:n*H], np.float64).reshape(n, H, 2)**2).sum(1)
+    def side_db(e):                # 좌우 차이(dB, +는 왼쪽)
+        s = e.sum(0) + 1e-14
+        return 10*np.log10(s[0]/s[1])
+    def start_same_way(v, want):   # 끝에서 거꾸로 0.5초씩, 들리는 곳의 방향이 want 와 같은 동안의 시작 위치(샘플)
+        e = blocks(v)
+        w = [(max(0, i - 5), e[max(0, i - 5):i]) for i in range(len(e), 0, -5)]
+        top = max(x.sum() for _, x in w)
+        start = len(v)
+        for i, x in w:
+            if x.sum() >= top*0.04:      # 14dB 넘게 작은 곳(쉬는 곳)은 방향을 따지지 않음
+                d = side_db(x)
+                if abs(d - want) > 6 or (abs(want) >= 3 and d*want < 0): break
+            start = i*(SR//10)
+        return start
+    used = {}
+    for p in pieces: used.setdefault(p['uid'], []).append((p.get('base', 0), p.get('base', 0) + len(p['audio'])))
+    starts = {(p['uid'], p.get('base', 0)) for p in pieces}
+    donors = []                  # (채널, 조각, 시작, 끝): 쉬는 곳에서 끝나는 핥기
+    for q in pool:
+        for c in (0, 1):
+            before = 0.0
+            for s, e in lick_pauses(q['audio'][:, c]):
+                end = min(len(q['audio']), int((s + FLOW_TAIL)*SR))
+                begin = max(int(before*SR), end - int(need*SR))
+                if end - begin >= 2*SR: donors.append((c, q, begin, end))
+                before = e
+    feats, taken, out, joined = {}, [], [], 0
+    free = lambda q, i, j, ranges: all(not (u == q['uid'] and q.get('base', 0) + i < b and q.get('base', 0) + j > a) for u, a, b in ranges)
+    every = [(u, a, b) for u, v in used.items() for a, b in v]
+    for p in pieces:
+        a = p['audio']; n = len(a)
+        if (p['uid'], p.get('base', 0) + n) in starts or n < 4*SR:     # 원본에서 바로 이어지거나 너무 짧음
+            out.append(p); continue
+        way = side_db(blocks(a[n - SR//2:]))     # 끝 0.5초에 소리가 나는 방향(조각의 L/R 이름표가 아니라 실제 소리)
+        c = 0 if way >= 0 else 1
+        tail = a[max(0, n - 20*SR):, c]
+        if any(e >= len(tail)/SR - 0.6 for s, e in lick_pauses(tail)):   # 이미 쉬면서 끝남
+            out.append(p); continue
+        want = lick_sound(a[n - 2*SR:, c])
+        near = taken + [(p['uid'], p.get('base', 0) + n - 60*SR, p.get('base', 0) + n)]
+        same = []                 # 방향이 맞는 뒤쪽만 씀(2초 넘게 남을 때)
+        for _, q, i, j in (d for d in donors if d[0] == c):
+            i += start_same_way(q['audio'][i:j], way)
+            if j - i >= 2*SR and free(q, i, j, near): same.append((c, q, i, j))
+        def gap(d):
+            key = (id(d[1]), d[2], c)
+            if key not in feats: feats[key] = lick_sound(d[1]['audio'][d[2]:d[2] + 2*SR, c])
+            v = feats[key]
+            return abs(v[0] - want[0])/4 + abs(v[1] - want[1]) + abs(v[2] - want[2])/6
+        pick = [d for d in same if free(d[1], d[2], d[3], every)] or same    # 안 쓴 곳 먼저
+        if not pick: out.append(p); continue     # 방향이 맞는 핥기가 없으면 붙이지 않음
+        best = min(pick, key=gap); _, q, i, j = best
+        add = np.array(q['audio'][i:j], np.float32)
+        add *= 10**(float(np.clip(want[0] - feats[(id(q), i, c)][0], -3, 3))/20)
+        k = min(int(0.8*SR), len(add)//2, n//2)
+        t = np.linspace(0, np.pi/2, k, dtype=np.float32)[:, None]
+        mid = a[n - k:]*np.cos(t) + add[:k]*np.sin(t)
+        end = min(SR, len(add) - k)
+        if end > 0: add[-end:] *= np.linspace(1, 0, end, dtype=np.float32)[:, None]
+        out.append(dict(p, audio=big_cat([a[:n - k], mid, add[k:]]), long=False))
+        taken.append((q['uid'], q.get('base', 0) + i, q.get('base', 0) + j)); joined += 1
+    if joined: print(f"끊기는 끝에 같은 귀 핥기를 이어 붙임: {joined}곳")
+    return out
 
 def snap_swaps(x, licks):     # 남기는 귀가 바뀌는 시각도 소리 사이로 옮김
     out = list(sorted(licks))
@@ -1080,7 +1374,8 @@ def cut_gap(P):   # 원본 템포에서 잘린 자리에 둘 틈(초)
     return max(0.0, float(P['flow_pause_s'])) if P['keep_flow'] else 0.0
 
 def gapped(P):    # stitch 에서 원본과 이어지지 않는 자리를 겹치지 않고 띄움
-    return dict(P, xfade_s=-cut_gap(P)) if cut_gap(P) else P
+    v = float(P['flow_pause_s']) if P['keep_flow'] else 0.0
+    return dict(P, xfade_s=-v, flow_cross=v < 0) if v else P     # 음수: 그만큼 겹쳐 넘김(조용한 길이에 맞춰 줄이지 않음)
 
 def hold_sides(seq, P):   # 원본 템포: 최소 장면 길이보다 짧은 좌우 전환은 좌우를 뒤집어 옆 장면에 합침. (조각, 뒤집은 곳 수)
     need = float(P['min_scene_s'])*SR
@@ -1408,7 +1703,7 @@ def read_back(f):                # 저장한 파일을 조금씩 풀어 (초, ff
 
 def source_kbps(files):           # 원본 소리의 평균 비트레이트(영상은 빼고 소리만 따로 재 봄)
     best = 0
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=TEMP_ROOT, prefix='_work_tmp_kbps_') as tmp:   # C: 의 시스템 임시 폴더 대신 고른 임시 위치에
         t = Path(tmp) / 'a.mka'
         for f in files:
             r = subprocess.run(['ffmpeg', '-hide_banner', '-y', '-i', str(f), '-map', '0:a:0', '-c', 'copy', str(t)],
@@ -1428,22 +1723,56 @@ def stream_kind(f, sample_format=False):
     m = re.search(r'Audio: (\w+)[^,]*, (\d+) Hz, ([^,]+)', text)
     return m.groups() if m else None
 
-def decode_raw(files, raw):       # 형식이 같은 조각은 한 흐름으로 이어서 풂(경계에서 파형이 끊기지 않게)
+class NoRoom(Exception): pass
+
+class Ram:                        # ffmpeg 출력을 담는 램 버퍼
+    def __init__(self, size):
+        self.buf, self.n = held(np.empty(size, np.uint8)), 0
+    def run(self, cmd):
+        view = memoryview(self.buf)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, creationflags=detect.NOWIN) as p:
+            while True:
+                got = p.stdout.readinto(view[self.n:self.n + (1 << 22)])
+                if not got:
+                    if self.n == len(view) and p.stdout.read(1): p.kill(); raise NoRoom
+                    break
+                self.n += got
+        return p.returncode
+
+def decode_raw(files, raw, ram=None):   # 형식이 같은 조각은 한 흐름으로 이어서 풂(경계에서 파형이 끊기지 않게)
     out_args = ['-vn', '-f', 'f32le', '-ac', '2', '-ar', str(SR), '-']
+    def sink():
+        if ram is None: return open(raw, 'wb', opener=short_lived)
+        ram.n = 0; return contextlib.nullcontext()
+    def pour(cmd, o):
+        if ram: return ram.run(cmd)
+        return subprocess.run(cmd, stdout=o, creationflags=detect.NOWIN).returncode
     kinds = {stream_kind(f) for f in files} if len(files) > 1 else set()
     if len(kinds) == 1 and None not in kinds:
         lst = raw.with_suffix('.txt')
         lst.write_text(''.join("file '%s'\n" % str(f).replace("'", "'\\''") for f in files), 'utf-8')
-        with open(raw, 'wb') as o:
-            r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', str(lst), *out_args],
-                               stdout=o, creationflags=detect.NOWIN)
+        with sink() as o:
+            code = pour(['ffmpeg', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', str(lst), *out_args], o)
         lst.unlink()
-        if r.returncode == 0: return
+        if code == 0: return
         print('조각을 한 번에 풀지 못해 하나씩 풉니다.')
-    with open(raw, 'wb') as o:
+    with sink() as o:
         for f in files:
-            subprocess.run(['ffmpeg', '-v', 'error', '-i', str(f), *out_args], stdout=o, check=True,
-                           creationflags=detect.NOWIN)
+            cmd = ['ffmpeg', '-v', 'error', '-i', str(f), *out_args]
+            code = pour(cmd, o)
+            if code: raise subprocess.CalledProcessError(code, cmd)
+
+def decode_ram(files, raw):       # 램에 담을 수 있으면 배열, 아니면 None
+    secs = [duration(f) for f in files]
+    size = (int(sum(secs)*SR*1.02) + SR*len(files))*8
+    if not all(secs) or not spare(size): return None
+    try:
+        ram = Ram(size); decode_raw(files, raw, ram)
+    except (NoRoom, MemoryError):
+        raw.with_suffix('.txt').unlink(missing_ok=True)
+        return None
+    x = ram.buf[:ram.n//8*8].view(np.float32).reshape(-1, 2); x.flags.writeable = False
+    return x
 
 def duration(f):                  # 조각 하나의 길이(초). 모르면 0
     r = subprocess.run(['ffmpeg', '-hide_banner', '-i', str(f)], capture_output=True, creationflags=detect.NOWIN)
@@ -1672,7 +2001,8 @@ def both_talk(x, out, name, P):   # 핥기+긁기 녹음의 지울 곳: 받아�
         if near < P.get('tag_prob', 0.3): continue
         for text, ts in chans:
             if ts and len(text) >= P.get('min_chars', 6) and len(set(text)) >= 4:
-                talk.append((max(0, t + ts[0] - P['both_talk_pad_s']), t + ts[-1] + P['both_talk_pad_s']))
+                before, after = FLOW_TALK_PAD if P.get('keep_flow') else (P['both_talk_pad_s'],)*2
+                talk.append((max(0, t + ts[0] - before), t + ts[-1] + after))
     merged = []
     for s, e in union(talk):
         if merged and s - merged[-1][1] <= P['both_talk_gap_s']: merged[-1] = (merged[-1][0], e)
@@ -2012,12 +2342,15 @@ def prepare(files, stem, a, P, rm_key='remove_segments', span=(0, 80)):
         if old_raw in a.temps: continue        # 방금 만든 것(좌우 CV의 먼저 읽은 쪽)은 둠
         try: old_raw.unlink()
         except OSError: pass
-    for old_tmp in [*cache.glob('*/_work_tmp_*'), *(temp.glob('_work_tmp_*') if temp else [])]:
+    for old_tmp in [*cache.glob('_work_tmp_*'), *cache.glob('*/_work_tmp_*'), *(temp.glob('_work_tmp_*') if temp else [])]:
         shutil.rmtree(old_tmp, ignore_errors=True)
-    a.temps.append(raw)
-    decode_raw(files, raw)
-    if raw.stat().st_size < 2*SR*8: sys.exit(f'음원이 너무 짧습니다(2초 미만): {stem}')   # 빈 파일은 memmap 도 안 됨
-    x = np.memmap(raw, np.float32, 'r').reshape(-1, 2); dur = len(x)/SR
+    x = decode_ram(files, raw)
+    if x is None:
+        a.temps.append(raw)
+        decode_raw(files, raw)
+    if (raw.stat().st_size if x is None else x.nbytes) < 2*SR*8: sys.exit(f'음원이 너무 짧습니다(2초 미만): {stem}')   # 빈 파일은 memmap 도 안 됨
+    if x is None: x = np.memmap(raw, np.float32, 'r').reshape(-1, 2)
+    dur = len(x)/SR
     rm = [(r['start'], r['end']) for r in res['remove']]
     must = [tuple(map(sec, s.split('-'))) for s in P.get('keep' + rm_key[len('remove'):], [])]
     if must:
@@ -2080,6 +2413,8 @@ def prepare(files, stem, a, P, rm_key='remove_segments', span=(0, 80)):
         center, _ = split_center(x, subtract(centers(), must), P)
         if flow:     # 애매한 짧은 판정(핥는 중 잠깐 가운데로 온 것)은 끊지 않고, 확실한 중앙 소리는 짧아도 지움
             center = union(carve([(s, e) for s, e in center if e - s >= 3], hush_spans(x)) + subtract(clear_center(x), must))
+            puff = learned.spans(vec, 'blow', FLOW_BLOW_THR)     # 짧은 바람(미미후)은 중앙으로 들려도 남김
+            center = [(s, e) for s, e in center if e - s >= FLOW_BLOW_MAX or not any(min(e, b) > max(s, a_) for a_, b in puff)]
         rest = subtract([(0, dur)], [(s, e) for s, e, _ in licks] + must)
         hard = rm + center                  # 경계를 옮겨도 넘어가지 않을 곳(말·직접 지움·뇌 핥기)
         rm += center + rest
@@ -2160,7 +2495,11 @@ def prepare(files, stem, a, P, rm_key='remove_segments', span=(0, 80)):
         blows.append((s, v))
         if any(min(e, b) - max(s, a_) > 0.3 for a_, b in manual_): forced.add(s)
     who = {'remove_segments_left': '왼쪽', 'remove_segments_right': '오른쪽'}.get(rm_key, '원본')
-    if flow: rm = subtract(snap_out(x, rm), must)
+    talk_kept = []
+    if flow:     # 말은 좁게 넓히고(핥기를 덜 잃음), 그 밖은 전처럼 핥는 소리 사이까지 넓힘
+        said_ = subtract(speech, must)
+        rm = union(snap_out(x, subtract(rm, said_)) + snap_out(x, said_, FLOW_SNAP_TALK))
+        rm = subtract(flow_talk(x, rm, said_, mus + [tuple(map(sec, v.split('-'))) for v in manual], P, talk_kept), must)
     shortest = SR*3//10 if flow else SR      # 원본 템포는 짧은 소리도 버리지 않음
     keep, prev = [], P['head_drop_s']
     for s, e in sorted(rm) + [(dur, dur)]:
@@ -2228,7 +2567,7 @@ def prepare(files, stem, a, P, rm_key='remove_segments', span=(0, 80)):
                 audio_ = squeeze(y, P, i/SR, cuts, least=cap, left=cap)
             else: audio_ = y if long_ or P['keep_quiet'] else squeeze(y, P, i/SR, cuts)
             pieces.append(dict(audio=audio_, blow=any(min(e, j/SR) - max(s, i/SR) > (e - s)/2 for s, e in blow_stay),
-                               side=side, t=i/SR, cuts=cuts, uid=object(), long=long_, src=where,
+                               side=side, t=i/SR, cuts=cuts, uid=object(), long=long_, src=where, talk=(x, tuple(talk_kept)),
                                wanted=any(i/SR < b and j/SR > a_ for a_, b in must + [(s, e) for s, e, _ in (hand_ears if only else [])])))
             if flow:
                 joined = bool(chain) and chain[0] == i
@@ -2434,7 +2773,7 @@ def fast_concat(files, a):        # 다시 압축하지 않고 그대로 이어 
     path, tmp = path.parent/(path.name + out_ext), folder/f'_saving{out_ext}'
     codec = ['-c:a', 'flac' if first[0] == 'flac' else 'copy']
     extra = {'.wav': ['-rf64', 'auto'], '.m4a': ['-movflags', '+faststart']}.get(out_ext, [])
-    with tempfile.TemporaryDirectory() as t:
+    with tempfile.TemporaryDirectory(dir=TEMP_ROOT, prefix='_work_tmp_list_') as t:
         lst = Path(t)/'list.txt'
         lst.write_text(''.join("file '%s'\n" % str(f).replace("'", "'\\''") for f in files), 'utf-8')
         cmd = ['ffmpeg', '-v', 'error', '-nostats', '-progress', 'pipe:1', '-y', '-f', 'concat', '-safe', '0',
@@ -2538,7 +2877,7 @@ def main():
     ap.add_argument('--mode', choices=['analyze', 'sample', 'full', 'blow'], default='sample')
     ap.add_argument('--source'); ap.add_argument('--parts'); ap.add_argument('--seconds', type=float)
     ap.add_argument('--left'); ap.add_argument('--right'); ap.add_argument('--concat', nargs='+'); ap.add_argument('--fast', action='store_true'); ap.add_argument('--level', action='store_true')
-    ap.add_argument('--work', choices=['disk', 'ram'], default='disk')     # 긴 음성 배열을 둘 곳
+    ap.add_argument('--work', choices=['auto', 'disk', 'ram'], default='auto')     # 긴 음성 배열을 둘 곳
     ap.add_argument('--temp')         # 임시 파일을 만들 폴더. 없으면 저장할 폴더의 _cache
     ap.add_argument('--copy', type=int, default=1)
     ap.add_argument('--listen')       # 듣기 조각을 둘 폴더(GUI 대기열 항목마다 하나)
@@ -2546,9 +2885,12 @@ def main():
     ap.add_argument('--kbps', choices=['source', '320', '256', '192'], default='source')
     for f in ('--split', '--keep-order', '--trim', '--no-match'): ap.add_argument(f, action='store_true')
     a = ap.parse_args()
+    limits.apply()
     migrate.output(a.out)
     P = dict(D, **json.loads(Path(a.params).read_text('utf-8-sig')))
     check_ranges(P)
+    global TEMP_ROOT
+    TEMP_ROOT = temp_folder(a.temp)     # 이어 붙이기도 고른 임시 위치를 씀
     if a.concat: return concat(a.concat, a, P)
     if bool(a.left or a.right):
         if not (a.left and a.right): sys.exit('왼쪽과 오른쪽 음원을 둘 다 고르세요.')
@@ -2558,12 +2900,12 @@ def main():
         sources = [a.source or a.parts]
     a.run = run_folder(Path(a.out).resolve(), sources, a.copy)     # 만든 음성은 모두 out/음성
     a.temps = []
-    global SPILL_DIR
-    a.temp_root = temp_folder(a.temp)
+    global SPILL_DIR, MIX
+    MIX = a.work == 'auto'
+    a.temp_root = TEMP_ROOT
     detect.TEMP_DIR = a.temp_root
-    SPILL_DIR = None
-    if a.work == 'disk':
-        SPILL_DIR = a.temp_root or Path(a.out).resolve()/'_cache'; SPILL_DIR.mkdir(parents=True, exist_ok=True)
+    TEMP_ROOT = a.temp_root or Path(a.out).resolve()/'_cache'; TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+    SPILL_DIR = TEMP_ROOT if a.work != 'ram' else None
     a.listen = Path(a.listen).resolve() if a.listen else Path(a.out).resolve()/'_preview'
     a.listen.mkdir(parents=True, exist_ok=True)
     for f in a.listen.glob('*'):                           # 지난 실행의 듣기 조각
@@ -2691,6 +3033,7 @@ def process(a, P):
     had = size(pieces + both)
     pieces = drop_short(pieces)
     now = size(pieces + both); short += had - now
+    pool = list(pieces + both)
     if P['rate_min'] > 0 or P['rate_max'] > 0 or shaped(P):
         print('핥는 빠르기·방식으로 구간 고르기', flush=True)
         chosen = pick_regions(pieces + both, P)
@@ -2700,7 +3043,11 @@ def process(a, P):
     elif rest:
         chosen = [q for p in pieces + both for q in cut_scenes(p, P=P)]
         pieces = [p for p in chosen if p['side'] != 'B']; both = [p for p in chosen if p['side'] == 'B']
-    picked, final = now - size(pieces + both), by_ear(pieces + both)      # 길이 내역용
+    picked = now - size(pieces + both)
+    if flow:
+        pieces = flow_refill(pieces)
+        pieces = flow_bridge(pieces, pool, P)
+    final = by_ear(pieces + both)      # 길이 내역용
     print('3) 원본 소리 이어 붙이기' if orig else '3) 짝 맞추기와 겹치기', flush=True)
     progress(82, '좌우 맞추는 중')
     sides = {s: sorted((p for p in pieces if p['side'] == s), key=lambda p: p['t']) for s in 'LR'}
@@ -2739,9 +3086,6 @@ def process(a, P):
         if not (a.trim or P['fill_short'] or P['brain_on'] or flow):
             seq, moved = mirror_balance(seq, P)
             print('반대쪽 귀로 옮긴 장면:', ', '.join(moved) or '없음')
-        if flow and not (P['brain_on'] or P['fill_short']):
-            seq, held = hold_sides(seq, P)
-            if held: print(f"최소 장면 길이 {P['min_scene_s']:g}초: 짧은 좌우 전환 {held}곳은 좌우를 뒤집어 옆 장면에 합침")
         final = by_ear(seq)       # 길이 내역에는 뒤집은 뒤의 귀별 분량
         if a.keep_order and not P['fill_short']:       # 원래 순서: 번갈아 모으지 않음
             mix, placed_, spots = original_order(seq, P, blows)

@@ -184,7 +184,7 @@ def run(src, out, work, ffmpeg, models, cb=None, chosen='', threads=4, tag_threa
     if sample: P['sample_s'] = 120
     params = Path(work)/'params.json'; params.write_text(json.dumps(P), 'utf-8')
     sys.argv = ['build.py', '--mode', 'analyze' if ask else 'sample' if sample else 'full', *(['--left', str(src), '--right', str(right)] if right else ['--source', str(src)]), '--out', str(out),
-                '--temp', str(work), '--params', str(params), *extra, *(['--split'] if split and not sample else [])]
+                '--temp', str(work), '--work', 'disk', '--params', str(params), *extra, *(['--split'] if split and not sample else [])]
     old = set((Path(out)/'audio').rglob('*.' + fmt))
     log = Log(cb)
     try:
