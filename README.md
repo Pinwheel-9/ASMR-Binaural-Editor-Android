@@ -9,7 +9,7 @@ Languages: 한국어 · English · 日本語 · 中文
 
 [한국어](#korean) | [English](#english)
 
-[APK 다운로드 / Download APK](https://github.com/Pinwheel-9/ASMR-Binaural-Editor-Android/releases/latest) · [윈도우판 / Windows version](https://github.com/Pinwheel-9/ASMR-Binaural-Editor)
+[APK 다운로드 / Download APK](https://github.com/Pinwheel-9/ASMR-Binaural-Editor-Android/releases/latest) · [윈도우 / Windows](https://github.com/Pinwheel-9/ASMR-Binaural-Editor)
 
 </div>
 
